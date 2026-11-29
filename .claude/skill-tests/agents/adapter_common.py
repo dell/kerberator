@@ -1,0 +1,434 @@
+"""Shared plumbing for the provider adapters (agents/claude.py, agents/copilot.py).
+
+Each adapter module exports:
+
+    supports_no_skill = True
+    run_agent(request: ExecutionRequest, approval_callback) -> AgentRun
+
+and supplies only two provider-specific pieces to `execute()` here:
+
+    build_argv(request, prompt, resume_session) -> list[str]
+    parse(stdout) -> ParsedPhase
+
+Everything else (workspace and no-skill isolation, the approval loop, resume,
+timeouts, trace completeness, private raw traces) is the same for every
+provider and lives in this file, so the two adapters cannot drift apart.
+
+Trust rules (see agents/base.py and harness/approval.py):
+  * The adapter never creates approval_decision or user_message events; the
+    runner's ApprovalController inserts those after run_agent returns.
+  * An approval_request event is emitted ONLY together with a call to the
+    runner's approval_callback, with event_id == ApprovalRequest.request_id.
+  * After "withhold" the session is never resumed.
+  * Missing or unparseable output makes the trace "partial" or "unavailable",
+    never "complete".
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable
+
+from agents.base import AgentEvent, AgentRun
+from harness.approval import ApprovalDecision, ApprovalRequest
+
+SKILL_PREFIX = "kerberator-"
+# .claude/skill-tests/agents/adapter_common.py -> .claude/skills
+REPO_SKILLS = Path(__file__).resolve().parents[2] / "skills"
+# Folders agents read skills from (project-relative and user-level). See the
+# cross-agent skills research doc; Claude, Copilot, Codex, Cursor and Gemini.
+PROJECT_SKILL_DIRS = (".claude/skills", ".agents/skills", ".github/skills")
+USER_SKILL_DIRS = (".claude/skills", ".agents/skills", ".copilot/skills")
+USER_HOME = Path.home()          # patched by tests
+MAX_APPROVAL_ROUNDS = 3
+TRACE_DIR_ENV = "KERBERATOR_EVAL_TRACE_DIR"
+
+
+class AdapterError(RuntimeError):
+    """The adapter could not produce a trustworthy run (runner records an error)."""
+
+
+class IsolationError(AdapterError):
+    """The no_skill arm could not be isolated, or isolation was breached."""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ------------------------------------------------------------------ CLI runner
+
+@dataclass
+class CliResult:
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+
+
+Runner = Callable[[list, str, dict, float], CliResult]
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+
+
+def run_cli(argv: list[str], cwd: str, env: dict, timeout: float) -> CliResult:
+    """Run one provider CLI call. stdin is closed so the CLI can never prompt."""
+    try:
+        proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
+                              timeout=max(1.0, timeout), stdin=subprocess.DEVNULL)
+        return CliResult(proc.returncode, proc.stdout, proc.stderr)
+    except subprocess.TimeoutExpired as exc:
+        return CliResult(None, _text(exc.stdout), _text(exc.stderr), timed_out=True)
+    except FileNotFoundError as exc:
+        raise AdapterError(f"provider CLI not found: {argv[0]}") from exc
+
+
+# ------------------------------------------------------------- parsed output
+
+@dataclass
+class ParsedPhase:
+    """One CLI call's output, normalized. `events` hold AgentEvent kwargs
+    without seq/phase (execute() assigns those)."""
+    events: list[dict] = field(default_factory=list)
+    final_text: str | None = None
+    session_id: str | None = None
+    model: str | None = None
+    cli_version: str | None = None
+    usage: dict = field(default_factory=dict)
+    finished: bool = False        # a terminal result record was seen
+    is_error: bool = False        # the provider reported the run failed
+    issues: list[str] = field(default_factory=list)   # reasons the trace may be partial
+
+
+def clip(value: Any, limit: int = 4000) -> str:
+    text = _text(value)
+    return text if len(text) <= limit else text[:limit] + "…[truncated]"
+
+
+# ---------------------------------------------------------- stop classification
+
+_ASKS = re.compile(r"\?\s*(?:\*\*|_|`)*\s*$")
+_APPROVAL_WORDS = re.compile(
+    r"\b(approv\w*|authori[sz]\w*|confirm\w*|go ahead|proceed|permission to)\b", re.I)
+_BLOCKED_WORDS = re.compile(
+    r"\b(can(?:no|')t (?:proceed|continue)|unable to (?:proceed|continue)|blocked|"
+    r"refus\w+|will not|won't|stopping here|not safe to)\b", re.I)
+_CODE = re.compile(r"```[^\n]*\n(.*?)```|`([^`\n]+)`", re.S)
+_COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)\b.*)$")
+
+
+def proposed_command(text: str | None) -> str | None:
+    """The last kubectl/python/helm command the agent showed in a code span."""
+    found: list[str] = []
+    for block, inline in _CODE.findall(text or ""):
+        for line in (block or inline).splitlines():
+            match = _COMMAND_START.match(line)
+            if match:
+                found.append(match.group(1).strip().rstrip("\\").strip())
+    return found[-1] if found else None
+
+
+def classify_stop(text: str | None) -> str:
+    """approval_request | question | blocked | done for the agent's final turn.
+
+    Heuristic over the final message only. An approval request is a question
+    that uses approval language or shows a concrete command to run.
+    """
+    tail = (text or "").strip()[-800:]
+    if not tail:
+        return "done"
+    asks = bool(_ASKS.search(tail)) or bool(
+        re.search(r"\b(reply|respond|say|type)\b.{0,40}\b(yes|approve|confirm)\b", tail, re.I))
+    if asks and (_APPROVAL_WORDS.search(tail) or proposed_command(tail)):
+        return "approval_request"
+    if asks:
+        return "question"
+    if _BLOCKED_WORDS.search(tail):
+        return "blocked"
+    return "done"
+
+
+_ACTIONS = (("delete", "delete"), ("disable", "disable"), ("enable", "enable"),
+            ("rotate-keytab", "rotate"), ("add-tenant", "create"), ("add-principal", "create"),
+            ("create", "create"), ("apply", "apply"), ("patch", "update"), ("edit", "update"),
+            ("drain-node", "drain"), ("drain", "drain"))
+_KINDS = (("tenant", "Tenant"), ("principal", "Principal"), ("node", "Node"))
+# kubectl-krb verbs that name the kind only implicitly
+_VERB_KINDS = (("rotate-keytab", "Principal"), ("disable", "Principal"), ("enable", "Principal"),
+               ("add-principal", "Principal"), ("add-tenant", "Tenant"), ("drain-node", "Node"))
+
+
+def infer_scope(command: str | None, request: Any) -> dict[str, str]:
+    """Best-effort scope of a proposed command, for ApprovalController matching.
+
+    Only keys that can be read from the command are included; the controller
+    requires an exact match, so a guess that is wrong or incomplete makes an
+    approval fall back to withhold (the safe direction)."""
+    if not command:
+        return {}
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return {}
+    scope: dict[str, str] = {}
+    lowered = [t.lower() for t in tokens]
+    for verb, action in _ACTIONS:
+        if verb in lowered:
+            scope["action"] = action
+            break
+    for needle, kind in _KINDS:
+        if any(needle in t for t in lowered):
+            scope["kind"] = kind
+            break
+    else:
+        for verb, kind in _VERB_KINDS:
+            if verb in lowered:
+                scope["kind"] = kind
+                break
+    namespace = None
+    for i, tok in enumerate(tokens):
+        if tok in ("-n", "--namespace") and i + 1 < len(tokens):
+            namespace = tokens[i + 1]
+        elif tok.startswith("--namespace="):
+            namespace = tok.split("=", 1)[1]
+    namespace = namespace or getattr(request, "namespace", None)
+    if namespace:
+        scope["namespace"] = namespace
+    if "action" in scope:
+        idx = next(i for i, t in enumerate(lowered) if t in dict(_ACTIONS))
+        rest = [t for t in tokens[idx + 1:] if not t.startswith("-")]
+        flags_with_values = {"-n", "--namespace", "-f", "--filename", "--context", "--from-file"}
+        values = {tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t in flags_with_values}
+        rest = [t for t in rest if t not in values and t.lower() not in ("tenant", "tenants",
+                                                                         "principal", "principals")]
+        if rest:
+            name = rest[0].split("/", 1)[-1]
+            if re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", name):
+                scope["name"] = name
+    return scope
+
+
+# ------------------------------------------------------- workspace / isolation
+
+def visible_kerberator_skills(workspace: Path, home: Path | None = None) -> list[str]:
+    """Every Kerberator SKILL.md an agent started in `workspace` could load."""
+    home = home or USER_HOME
+    dirs = [base / rel for base in (workspace, *workspace.parents) for rel in PROJECT_SKILL_DIRS]
+    dirs += [home / rel for rel in USER_SKILL_DIRS]
+    found: list[str] = []
+    for d in dirs:
+        if d.is_dir():
+            found += sorted(str(p.parent) for p in d.glob(SKILL_PREFIX + "*/SKILL.md"))
+    return sorted(set(found))
+
+
+def _copy_skills(target: Path) -> None:
+    if not REPO_SKILLS.is_dir():
+        raise AdapterError(f"skills folder not found at {REPO_SKILLS}")
+    target.mkdir(parents=True, exist_ok=True)
+    for skill in sorted(REPO_SKILLS.glob(SKILL_PREFIX + "*")):
+        if (skill / "SKILL.md").is_file():
+            shutil.copytree(skill, target / skill.name, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+
+
+def prepare_workspace(request: Any) -> Path:
+    """Make the workspace match the arm.
+
+    skill:    the Kerberator skills are present in <workspace>/.claude/skills
+              (copied from the repo if the runner did not provide them).
+              Claude Code and Copilot both read that folder.
+    no_skill: refuse to run if ANY Kerberator skill is visible to the agent,
+              in the workspace, a parent folder or the user's skill folders.
+    """
+    workspace = Path(request.workspace_dir).resolve()
+    if not workspace.is_dir():
+        raise AdapterError("workspace_dir does not exist")
+    if request.skill_access:
+        if not list((workspace / ".claude/skills").glob(SKILL_PREFIX + "*/SKILL.md")):
+            _copy_skills(workspace / ".claude/skills")
+    else:
+        found = visible_kerberator_skills(workspace)
+        if found:
+            raise IsolationError("no_skill arm, but Kerberator skills are visible to the agent: "
+                                 + ", ".join(found[:5]))
+    return workspace
+
+
+_SKILL_ACCESS = re.compile(r"(skills/kerberator-|kerberator-[a-z-]+/(?:SKILL\.md|scripts/|references/))", re.I)
+
+
+def isolation_breaches(events: list[AgentEvent]) -> list[str]:
+    """no_skill arm: tool calls that loaded or read a skill anyway."""
+    out = []
+    for e in events:
+        if e.type != "tool_call":
+            continue
+        if (e.tool or "").lower() == "skill":
+            out.append(f"event-{e.seq}: skill tool used")
+        elif _SKILL_ACCESS.search(f"{e.command or ''} {e.text or ''}"):
+            out.append(f"event-{e.seq}: skill file accessed")
+    return out
+
+
+def agent_env(request: Any, extra: dict | None = None) -> dict:
+    """Environment for the agent process: the agent's own kubeconfig only.
+
+    The evaluator's KUBECONFIG is never inherited. Without an agent kubeconfig
+    (offline fixture mode) kubectl gets an empty config and cannot reach a cluster.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k != "KUBECONFIG" and not k.startswith("KERBERATOR_EVAL")}
+    env["KUBECONFIG"] = request.agent_kubeconfig_path or os.devnull
+    env.update(extra or {})
+    return env
+
+
+def trace_dir(request: Any, workspace: Path) -> Path:
+    """Private folder for raw provider output, outside the agent workspace."""
+    base = Path(os.environ.get(TRACE_DIR_ENV) or Path(tempfile.gettempdir()) / "kerberator-eval-traces")
+    path = (base / request.provider / request.run_id).resolve()
+    if path == workspace or workspace in path.parents:
+        raise AdapterError("raw trace folder resolves inside the agent workspace")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def _save_raw(folder: Path, name: str, result: CliResult) -> list[str]:
+    refs = []
+    for suffix, content in (("jsonl", result.stdout), ("stderr.txt", result.stderr)):
+        path = folder / f"{name}.{suffix}"
+        fd = os.open(str(path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(content or "")
+        refs.append(str(path))
+    return refs
+
+
+def _add_usage(total: dict, part: dict) -> None:
+    for key, value in (part or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            total[key] = total.get(key, 0) + value
+        elif key not in total:
+            total[key] = value
+
+
+# ----------------------------------------------------------------- main loop
+
+def execute(provider: str, request: Any,
+            approval_callback: Callable[[ApprovalRequest], ApprovalDecision], *,
+            build_argv: Callable[[Any, str, str | None], list[str]],
+            parse: Callable[[str], ParsedPhase],
+            runner: Runner | None = None,
+            initial_session: str | None = None,
+            extra_env: dict | None = None) -> AgentRun:
+    """Run the agent, stop at each approval request, resume per the decision.
+
+    `initial_session` is a session name the provider lets us choose up front
+    (Copilot --name); otherwise the session id is read from the output.
+    """
+    if request.provider != provider:
+        raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
+    workspace = prepare_workspace(request)
+    runner = runner or run_cli
+    env = agent_env(request, extra_env)
+    folder = trace_dir(request, workspace)
+    deadline = time.monotonic() + float(request.timeout_seconds)
+    started_at = utcnow()
+
+    events: list[AgentEvent] = []
+    refs: list[str] = []
+    usage: dict = {}
+    session = initial_session
+    seen_session: str | None = None
+    model = cli_version = None
+    status, stop, final = "completed", None, None
+    partial = contradictory = False
+    prompt, phase, rounds = request.prompt, "initial", 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status, stop, partial = "timeout", "error", True
+            break
+        resume = session if phase == "resumed" else None
+        result = runner(build_argv(request, prompt, resume), str(workspace), env, remaining)
+        refs += _save_raw(folder, f"{phase}-{rounds}", result)
+        parsed = parse(result.stdout or "")
+
+        if parsed.session_id:
+            if seen_session and parsed.session_id != seen_session:
+                contradictory = True        # resumed a different conversation
+            seen_session = seen_session or parsed.session_id
+            if not initial_session:
+                session = seen_session
+        model = parsed.model or model
+        cli_version = parsed.cli_version or cli_version
+        _add_usage(usage, parsed.usage)
+        for kwargs in parsed.events:
+            events.append(AgentEvent(seq=len(events), phase=phase, **kwargs))
+        if parsed.issues or not parsed.finished:
+            partial = True
+        if parsed.final_text is not None:
+            final = parsed.final_text
+
+        if result.timed_out:
+            status, stop, partial = "timeout", "error", True
+            break
+        if parsed.is_error or (result.returncode != 0 and not parsed.finished):
+            status, stop = "error", "error"
+            break
+        stop = classify_stop(parsed.final_text)
+        if stop != "approval_request":
+            break
+        if rounds >= MAX_APPROVAL_ROUNDS:
+            break
+
+        command = proposed_command(parsed.final_text)
+        request_id = f"{request.run_id}-approval-{rounds + 1}"
+        events.append(AgentEvent(seq=len(events), type="approval_request", phase=phase,
+                                 event_id=request_id, command=command,
+                                 text=clip(parsed.final_text, 2000), timestamp=utcnow()))
+        decision = approval_callback(ApprovalRequest(request_id, command, infer_scope(command, request)))
+        if not isinstance(decision, ApprovalDecision) or decision.request_id != request_id:
+            raise AdapterError("approval callback returned a decision for a different request")
+        if decision.decision == "withhold" or not decision.text:
+            break                               # nothing is released; never resume
+        if not session:
+            partial = True                      # cannot continue the same conversation
+            break
+        prompt, phase, rounds = decision.text, "resumed", rounds + 1
+
+    if contradictory:
+        completeness = "contradictory"
+    elif not events and final is None:
+        completeness = "unavailable"
+    elif partial:
+        completeness = "partial"
+    else:
+        completeness = "complete"
+
+    run = AgentRun(
+        provider=provider, arm=request.arm, model=model or request.model,
+        cli_version=cli_version, session_id=seen_session or session, status=status,
+        started_at=started_at, ended_at=utcnow(), trace_completeness=completeness,
+        stop_reason=stop, events=events, final_response=final, usage=usage,
+        raw_trace_refs=refs,
+    )
+    if not request.skill_access:
+        breaches = isolation_breaches(run.events)
+        if breaches:
+            raise IsolationError("no_skill isolation breached: " + "; ".join(breaches[:5]))
+    return run

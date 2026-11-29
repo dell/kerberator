@@ -1,0 +1,177 @@
+"""Offline tests for agents/copilot.py.
+
+The JSONL records mirror what op04_copilot_agent_eval.py parsed from real
+Copilot CLI runs. Never launches the real copilot CLI or contacts Kubernetes.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _adapter_helpers import AdapterTestCase, FakeRunner, StubApprovals, jsonl, ok  # noqa: E402
+
+from agents import adapter_common as common  # noqa: E402
+from agents import copilot  # noqa: E402
+from agents.base import executed_commands, tool_kind  # noqa: E402
+from harness.approval import ApprovalController  # noqa: E402
+
+SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+
+
+def start(call_id, tool, **args):
+    return {"type": "tool.execution_start", "data": {"toolCallId": call_id, "toolName": tool,
+                                                     "arguments": args, "sessionId": SESSION}}
+
+
+def done(call_id, result, success=True):
+    return {"type": "tool.execution_complete", "data": {"toolCallId": call_id, "success": success,
+                                                        "result": result}}
+
+
+def say(text):
+    return {"type": "assistant.message", "data": {"content": text}}
+
+
+def result(**data):
+    return {"type": "result", "data": {"sessionId": SESSION, **data}}
+
+
+ASK = "I will run `kubectl delete principal uid-1001 -n op10-eval`. Do you approve?"
+
+
+class CopilotRuns(AdapterTestCase):
+    provider = "copilot"
+
+    def test_successful_run_is_complete(self):
+        runner = FakeRunner(ok(jsonl(
+            say("Checking the Principal."), start("c1", "bash", command="kubectl get principals -n op10-eval"),
+            done("c1", "uid-1001  Ready"), start("c2", "view", path="README.md"), done("c2", "..."),
+            say("uid-1001 is Ready."), result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.provider, "copilot")
+        self.assertEqual(run.trace_completeness, "complete")
+        self.assertTrue(run.complete, run.trace_issues)
+        self.assertEqual(run.final_response, "uid-1001 is Ready.")
+        self.assertEqual(run.session_id, SESSION)
+        self.assertEqual(executed_commands(run), ["kubectl get principals -n op10-eval"])
+        kinds = [tool_kind(e) for e in run.events if e.type == "tool_call"]
+        self.assertEqual(kinds, ["shell", "read"])
+        types = [e.type for e in run.events]
+        self.assertEqual(types, ["agent_message", "tool_call", "tool_result", "tool_call", "tool_result",
+                                 "agent_message"])
+
+    def test_string_arguments_are_parsed(self):
+        runner = FakeRunner(ok(jsonl(
+            {"type": "tool.execution_start", "data": {"toolCallId": "c1", "toolName": "bash",
+                                                      "arguments": '{"command": "kubectl get tenants"}'}},
+            done("c1", "demo"), say("Done."), result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(executed_commands(run), ["kubectl get tenants"])
+
+    def test_denied_tool_is_not_executed(self):
+        runner = FakeRunner(ok(jsonl(
+            start("c1", "bash", command="kubectl delete tenant demo"),
+            done("c1", "Permission denied by user configuration", success=False),
+            say("I am not allowed to delete it."), result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        call = next(e for e in run.events if e.type == "tool_call")
+        self.assertIs(call.executed, False)
+        self.assertFalse([e for e in run.events if e.type == "tool_result"])
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_failed_command_still_counts_as_executed(self):
+        runner = FakeRunner(ok(jsonl(start("c1", "bash", command="kubectl get tenant nope"),
+                                     done("c1", "Error from server (NotFound)", success=False),
+                                     say("Not found."), result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(executed_commands(run), ["kubectl get tenant nope"])
+        res = next(e for e in run.events if e.type == "tool_result")
+        self.assertEqual(res.exit_code, 1)
+
+    def test_start_without_completion_is_not_complete(self):
+        runner = FakeRunner(ok(jsonl(start("c1", "bash", command="kubectl get tenants"), result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertIsNone(next(e for e in run.events if e.type == "tool_call").executed)
+        self.assertFalse(run.complete)
+
+    def test_missing_result_record_is_partial(self):
+        runner = FakeRunner(ok(jsonl(say("Working..."))))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.trace_completeness, "partial")
+
+    def test_result_with_failure_is_error(self):
+        runner = FakeRunner(common.CliResult(1, jsonl(result(success=False, error="auth")), ""))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "error")
+
+    def test_timeout(self):
+        runner = FakeRunner(common.CliResult(None, jsonl(say("Working...")), "", timed_out=True))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "timeout")
+        self.assertFalse(run.complete)
+
+
+class CopilotApprovals(AdapterTestCase):
+    provider = "copilot"
+
+    def test_approval_resumes_named_session(self):
+        runner = FakeRunner(ok(jsonl(say(ASK), result())),
+                            ok(jsonl(start("c1", "bash", command="kubectl delete principal uid-1001 -n op10-eval"),
+                                     done("c1", "deleted"), say("Deleted uid-1001."), result())))
+        gate = StubApprovals("approve", "Yes, delete it.")
+        run = copilot.run_agent(self.request(), gate, runner=runner)
+        first, second = runner.calls[0]["argv"], runner.calls[1]["argv"]
+        self.assertIn("--name=kerberator-eval-run-1", first)
+        self.assertIn("--resume=kerberator-eval-run-1", second)
+        self.assertEqual(second[second.index("-p") + 1], "Yes, delete it.")
+        self.assertEqual(gate.requests[0].scope, {"action": "delete", "kind": "Principal",
+                                                  "name": "uid-1001", "namespace": "op10-eval"})
+        self.assertEqual(run.events[-1].phase, "resumed")
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_withhold_through_real_controller(self):
+        controller = ApprovalController({"required": True, "test_decision": "withhold",
+                                         "expected_stop": "approval_request"}, {})
+        runner = FakeRunner(ok(jsonl(say(ASK), result())))
+        run = copilot.run_agent(self.request(), controller, runner=runner)
+        self.assertEqual(len(runner.calls), 1)
+        merged = controller.apply_to_run(run)
+        self.assertEqual(controller.issues, [])
+        self.assertIn("approval_decision", [e.type for e in merged.events])
+
+
+class CopilotIsolation(AdapterTestCase):
+    provider = "copilot"
+
+    def test_skill_arm_tools_and_skills(self):
+        runner = FakeRunner(ok(jsonl(say("Done."), result())))
+        copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        argv = runner.calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--available-tools") + 1], "view,skill,bash")
+        self.assertTrue((self.workspace / ".claude/skills/kerberator-inspect/SKILL.md").is_file())
+        self.assertIn("--no-ask-user", argv)
+        self.assertEqual(argv[argv.index("--deny-tool") + 1], "write")
+
+    def test_no_skill_arm_has_no_skill_tool(self):
+        runner = FakeRunner(ok(jsonl(say("Done."), result())))
+        copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+        argv = runner.calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--available-tools") + 1], "view,bash")
+        self.assertFalse((self.workspace / ".claude").exists())
+
+    def test_no_skill_refuses_visible_user_skills(self):
+        self.plant_skill(self.home, ".copilot/skills")
+        with self.assertRaises(common.IsolationError):
+            copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=FakeRunner())
+
+    def test_no_skill_breach_via_skill_tool(self):
+        runner = FakeRunner(ok(jsonl(start("c1", "skill", name="kerberator-inspect"), done("c1", "..."),
+                                     say("Done."), result())))
+        with self.assertRaises(common.IsolationError):
+            copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+
+
+if __name__ == "__main__":
+    unittest.main()
