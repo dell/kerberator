@@ -175,6 +175,17 @@ Known limits:
 - The adapter decides the agent is asking for approval from its last message:
   a question with approval words or a command, or a request like "Please
   approve running `…`" (seen live from Copilot).
+- **Agents can read the whole disk.** No CLI limits reads to the workspace
+  (Codex's sandbox only limits writes; Claude's Read and Copilot's view take
+  any path). In an end-to-end test a no_skill Codex run read the repo's
+  `docs/` after decoding the repo path from a workspace folder named after it.
+  The adapters now drop environment variables that point at the checkout
+  (`PWD`, `OLDPWD`, `PATH` entries, ...) and, in **both** arms, raise
+  `IsolationError` for any tool call that names the checkout. Still: use a
+  neutral workspace path (e.g. `mktemp -d /tmp/keval.XXXXXX`), and for the
+  real benchmark prefer a machine, container or user account that has no
+  Kerberator checkout. Relative paths after an agent `cd`s elsewhere are not
+  caught.
 - **Codex and your shell profile.** By default Codex replays your interactive
   shell environment into every command, so an `export KUBECONFIG=…` in
   `~/.zshrc` would override the agent's kubeconfig. The adapter turns off the

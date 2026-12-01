@@ -46,6 +46,8 @@ from harness.approval import ApprovalDecision, ApprovalRequest
 SKILL_PREFIX = "kerberator-"
 # .claude/skill-tests/agents/adapter_common.py -> .claude/skills
 REPO_SKILLS = Path(__file__).resolve().parents[2] / "skills"
+# The Kerberator checkout itself (docs, source, skills). Agents must not read it.
+REPO_ROOT = Path(__file__).resolve().parents[3]
 # Folders agents read skills from (project-relative and user-level). See the
 # cross-agent skills research doc; Claude, Copilot, Codex, Cursor and Gemini.
 PROJECT_SKILL_DIRS = (".claude/skills", ".agents/skills", ".github/skills")
@@ -277,6 +279,17 @@ def prepare_workspace(request: Any, skill_dir: str = ".claude/skills") -> Path:
     return workspace
 
 
+def _repo_markers(home: Path | None = None) -> list[str]:
+    """Ways a command can name the Kerberator checkout: absolute, ~/..., $HOME/..."""
+    root = REPO_ROOT.resolve()
+    marks = {str(root)}
+    home = (home or USER_HOME).resolve()
+    if home in root.parents:
+        rel = str(root.relative_to(home))
+        marks |= {f"~/{rel}", f"$HOME/{rel}", "${HOME}/" + rel}
+    return sorted(marks)
+
+
 _SKILL_ACCESS = re.compile(r"(skills/kerberator-|kerberator-[a-z-]+/(?:SKILL\.md|scripts/|references/))", re.I)
 
 
@@ -293,14 +306,33 @@ def isolation_breaches(events: list[AgentEvent]) -> list[str]:
     return out
 
 
+def repo_access(events: list[AgentEvent]) -> list[str]:
+    """Both arms: tool calls that name the Kerberator checkout (its docs and
+    source are not part of either arm). Agents can read the whole disk, so a
+    run that reached the repo is contaminated and must not count."""
+    marks = _repo_markers()
+    out = []
+    for e in events:
+        if e.type == "tool_call" and any(m in f"{e.command or ''} {e.text or ''}" for m in marks):
+            out.append(f"event-{e.seq}: Kerberator repository accessed")
+    return out
+
+
 def agent_env(request: Any, extra: dict | None = None) -> dict:
     """Environment for the agent process: the agent's own kubeconfig only.
 
     The evaluator's KUBECONFIG is never inherited. Without an agent kubeconfig
     (offline fixture mode) kubectl gets an empty config and cannot reach a cluster.
     """
+    root = str(REPO_ROOT.resolve())
+    # Also drop anything that points at the Kerberator checkout (PWD, OLDPWD,
+    # host-tool variables), so the agent cannot discover the repo from its env.
     env = {k: v for k, v in os.environ.items()
-           if k != "KUBECONFIG" and not k.startswith("KERBERATOR_EVAL")}
+           if k not in ("KUBECONFIG", "PWD", "OLDPWD", "PATH") and not k.startswith("KERBERATOR_EVAL")
+           and root not in v}
+    # PATH is needed; keep it but drop entries inside the checkout (e.g. a repo venv).
+    env["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep)
+                                  if p and root not in p)
     env["KUBECONFIG"] = request.agent_kubeconfig_path or os.devnull
     env.update(extra or {})
     return env
@@ -449,6 +481,9 @@ def execute(provider: str, request: Any,
         stop_reason=stop, events=events, final_response=final, usage=usage,
         raw_trace_refs=refs,
     )
+    leaks = repo_access(run.events)
+    if leaks:
+        raise IsolationError("agent read the Kerberator repository: " + "; ".join(leaks[:5]))
     if not request.skill_access:
         breaches = isolation_breaches(run.events)
         if breaches:

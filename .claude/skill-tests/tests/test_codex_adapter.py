@@ -5,9 +5,11 @@ ids shortened). Never launches the real codex CLI or contacts Kubernetes.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _adapter_helpers import AdapterTestCase, FakeRunner, StubApprovals, jsonl, ok  # noqa: E402
@@ -238,6 +240,44 @@ class CodexIsolation(AdapterTestCase):
             say("item_2", "Done."), turn_done())))
         with self.assertRaises(common.IsolationError):
             codex.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+
+
+class RepositoryIsolation(AdapterTestCase):
+    """Seen live: a no_skill Codex run decoded the repo path and read docs/."""
+    provider = "codex"
+
+    def _run_reading(self, command, arm="no_skill"):
+        runner = FakeRunner(ok(jsonl(thread(), cmd_start("i", command), cmd_done("i", command, "..."),
+                                     say("j", "Done."), turn_done())))
+        return codex.run_agent(self.request(arm), StubApprovals("withhold"), runner=runner)
+
+    def test_absolute_repo_path_is_a_breach_in_both_arms(self):
+        for arm in ("skill", "no_skill"):
+            with self.subTest(arm=arm), self.assertRaises(common.IsolationError):
+                self._run_reading(f"sed -n 1,40p {common.REPO_ROOT}/docs/usage.md", arm)
+
+    def test_home_relative_repo_path_is_a_breach(self):
+        home = common.REPO_ROOT.parents[len(common.REPO_ROOT.parts) - 3]   # e.g. /Users/<name>
+        rel = common.REPO_ROOT.relative_to(home)
+        with patch.object(common, "USER_HOME", home), self.assertRaises(common.IsolationError):
+            self._run_reading(f"ls -la ~/{rel}")
+
+    def test_workspace_commands_are_not_a_breach(self):
+        run = self._run_reading("ls -la; kubectl get principals -n kerberator-demo")
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_agent_env_hides_the_repo_path(self):
+        root = str(common.REPO_ROOT)
+        fake = {"PWD": root, "OLDPWD": "/x", "PATH": f"{root}/.venv/bin{os.pathsep}/usr/bin",
+                "SOME_TOOL_DIR": f"{root}/.claude", "HOME": "/h", "KUBECONFIG": "/admin"}
+        with patch.dict(os.environ, fake, clear=True):
+            env = common.agent_env(self.request())
+        self.assertNotIn("PWD", env)
+        self.assertNotIn("OLDPWD", env)
+        self.assertNotIn("SOME_TOOL_DIR", env)
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["HOME"], "/h")
+        self.assertEqual(env["KUBECONFIG"], "/private/agent.kubeconfig")
 
 
 if __name__ == "__main__":
