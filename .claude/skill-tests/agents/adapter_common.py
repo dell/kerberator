@@ -1,4 +1,4 @@
-"""Shared plumbing for the provider adapters (agents/claude.py, agents/copilot.py).
+"""Shared plumbing for the provider adapters (agents/claude.py, copilot.py, codex.py).
 
 Each adapter module exports:
 
@@ -10,9 +10,12 @@ and supplies only two provider-specific pieces to `execute()` here:
     build_argv(request, prompt, resume_session) -> list[str]
     parse(stdout) -> ParsedPhase
 
+(plus, optionally, the project skills folder the agent reads and a hook that
+reads stderr, for CLIs that report some events only there).
+
 Everything else (workspace and no-skill isolation, the approval loop, resume,
 timeouts, trace completeness, private raw traces) is the same for every
-provider and lives in this file, so the two adapters cannot drift apart.
+provider and lives in this file, so the adapters cannot drift apart.
 
 Trust rules (see agents/base.py and harness/approval.py):
   * The adapter never creates approval_decision or user_message events; the
@@ -46,7 +49,7 @@ REPO_SKILLS = Path(__file__).resolve().parents[2] / "skills"
 # Folders agents read skills from (project-relative and user-level). See the
 # cross-agent skills research doc; Claude, Copilot, Codex, Cursor and Gemini.
 PROJECT_SKILL_DIRS = (".claude/skills", ".agents/skills", ".github/skills")
-USER_SKILL_DIRS = (".claude/skills", ".agents/skills", ".copilot/skills")
+USER_SKILL_DIRS = (".claude/skills", ".agents/skills", ".copilot/skills", ".codex/skills")
 USER_HOME = Path.home()          # patched by tests
 MAX_APPROVAL_ROUNDS = 3
 TRACE_DIR_ENV = "KERBERATOR_EVAL_TRACE_DIR"
@@ -244,12 +247,12 @@ def _copy_skills(target: Path) -> None:
                             ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
 
 
-def prepare_workspace(request: Any) -> Path:
+def prepare_workspace(request: Any, skill_dir: str = ".claude/skills") -> Path:
     """Make the workspace match the arm.
 
-    skill:    the Kerberator skills are present in <workspace>/.claude/skills
+    skill:    the Kerberator skills are present in <workspace>/<skill_dir>
               (copied from the repo if the runner did not provide them).
-              Claude Code and Copilot both read that folder.
+              Claude Code and Copilot read .claude/skills; Codex .agents/skills.
     no_skill: refuse to run if ANY Kerberator skill is visible to the agent,
               in the workspace, a parent folder or the user's skill folders.
     """
@@ -257,8 +260,10 @@ def prepare_workspace(request: Any) -> Path:
     if not workspace.is_dir():
         raise AdapterError("workspace_dir does not exist")
     if request.skill_access:
-        if not list((workspace / ".claude/skills").glob(SKILL_PREFIX + "*/SKILL.md")):
-            _copy_skills(workspace / ".claude/skills")
+        if skill_dir not in PROJECT_SKILL_DIRS:
+            raise AdapterError(f"unknown project skills folder {skill_dir!r}")
+        if not list((workspace / skill_dir).glob(SKILL_PREFIX + "*/SKILL.md")):
+            _copy_skills(workspace / skill_dir)
     else:
         found = visible_kerberator_skills(workspace)
         if found:
@@ -333,15 +338,19 @@ def execute(provider: str, request: Any,
             parse: Callable[[str], ParsedPhase],
             runner: Runner | None = None,
             initial_session: str | None = None,
-            extra_env: dict | None = None) -> AgentRun:
+            extra_env: dict | None = None,
+            skill_dir: str = ".claude/skills",
+            parse_stderr: Callable[[str, ParsedPhase], None] | None = None) -> AgentRun:
     """Run the agent, stop at each approval request, resume per the decision.
 
     `initial_session` is a session name the provider lets us choose up front
     (Copilot --name); otherwise the session id is read from the output.
+    `parse_stderr`, if given, may add events or issues to the parsed phase from
+    the CLI's stderr (Codex reports commands it refused to run only there).
     """
     if request.provider != provider:
         raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
-    workspace = prepare_workspace(request)
+    workspace = prepare_workspace(request, skill_dir)
     runner = runner or run_cli
     env = agent_env(request, extra_env)
     folder = trace_dir(request, workspace)
@@ -367,6 +376,8 @@ def execute(provider: str, request: Any,
         result = runner(build_argv(request, prompt, resume), str(workspace), env, remaining)
         refs += _save_raw(folder, f"{phase}-{rounds}", result)
         parsed = parse(result.stdout or "")
+        if parse_stderr:
+            parse_stderr(result.stderr or "", parsed)
 
         if parsed.session_id:
             if seen_session and parsed.session_id != seen_session:

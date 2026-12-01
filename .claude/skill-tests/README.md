@@ -22,8 +22,10 @@ kerberator/
         │   └── approval.py                <-- NEW: trusted approval delivery
         ├── agents/
         │   ├── base.py                    <-- your hardened file from earlier package
-        │   ├── copilot.py                 <-- Manasvi to implement
-        │   └── claude.py                  <-- Manasvi to implement
+        │   ├── adapter_common.py          <-- shared adapter loop (Manasvi)
+        │   ├── claude.py                  <-- Claude Code adapter (Manasvi)
+        │   ├── copilot.py                 <-- GitHub Copilot CLI adapter (Manasvi)
+        │   └── codex.py                   <-- OpenAI Codex CLI adapter (Manasvi)
         ├── grading/
         │   ├── results.py                 <-- your hardened file containing RunReport
         │   └── common.py                  <-- Anvesha to implement
@@ -130,14 +132,16 @@ def run_agent(request: ExecutionRequest,
 |---|---|---|---|
 | `agents.claude` | `claude -p --output-format stream-json --verbose --permission-mode dontAsk` | `--resume <session_id>` read from the stream | `--disable-slash-commands`, Skill tool denied |
 | `agents.copilot` | `copilot -p … --output-format json --no-ask-user` | `--name=kerberator-eval-<run_id>` then `--resume=<same name>` | `skill` left out of `--available-tools` |
+| `agents.codex` | `codex exec --json --ignore-user-config --ignore-rules …` | `codex exec resume <thread_id>` (id from `thread.started`) | no skills copied; visibility and trace checks only (Codex has no switch to turn skills off) |
 
 Shared behaviour lives in `agents/adapter_common.py`:
 
 - **Workspace.** In the skill arm, the Kerberator skills are copied into
-  `<workspace>/.claude/skills` (without their `tests/`). In the no_skill arm,
-  the run is refused if any Kerberator `SKILL.md` is visible in the workspace,
-  a parent folder, or `~/.claude/skills`, `~/.agents/skills` or
-  `~/.copilot/skills`. A no_skill trace that still reads a skill file or uses
+  the folder the agent reads, without their `tests/`: `<workspace>/.claude/skills`
+  for Claude and Copilot, `<workspace>/.agents/skills` for Codex. In the
+  no_skill arm, the run is refused if any Kerberator `SKILL.md` is visible in
+  the workspace, a parent folder, or `~/.claude/skills`, `~/.agents/skills`,
+  `~/.copilot/skills` or `~/.codex/skills`. A no_skill trace that still reads a skill file or uses
   the skill tool raises `IsolationError`, so the run can never count.
 - **Approval.** The adapter classifies the agent's final message
   (`approval_request`, `question`, `blocked` or `done`). On an approval request
@@ -145,20 +149,32 @@ Shared behaviour lives in `agents/adapter_common.py`:
   the agent showed and the scope it can read from that command (`action`,
   `kind`, `name`, `namespace`), and resumes the same session only for
   approve, deny or reply. It stops after withhold, or after 3 rounds.
-- **Tools.** Shell is limited to `kubectl` and `python3`, and file-writing
-  tools are denied. The agent process gets `KUBECONFIG` set to the agent's own
+- **Tools.** For Claude and Copilot, shell is limited to `kubectl` and
+  `python3`, and file-writing tools are denied. Codex has no per-command
+  allowlist; it runs in its `workspace-write` sandbox (writes only inside the
+  disposable workspace, network on so kubectl can reach the API server), with
+  web search, apps, plugins and browser tools off. The agent process gets `KUBECONFIG` set to the agent's own
   kubeconfig, or `/dev/null` in fixture mode. The evaluator's `KUBECONFIG` is
   never inherited.
 - **Raw traces.** Each call's stdout and stderr are saved with mode 0600 under
   `$KERBERATOR_EVAL_TRACE_DIR` (default `<tmp>/kerberator-eval-traces`), never
   inside the workspace. Only the paths go in `raw_trace_refs`.
-- **Overrides.** Set `KERBERATOR_CLAUDE_BIN` or `KERBERATOR_COPILOT_BIN` to
-  use a CLI that isn't on `PATH`.
+- **Overrides.** Set `KERBERATOR_CLAUDE_BIN`, `KERBERATOR_COPILOT_BIN` or
+  `KERBERATOR_CODEX_BIN` to use a CLI that isn't on `PATH`.
 
 Known limits:
 
 - GitHub does not document Copilot's JSONL. The parser follows the records the
   earlier `op04_copilot_agent_eval.py` saw, so check a live capture first.
+- **Codex and your shell profile.** By default Codex replays your interactive
+  shell environment into every command, so an `export KUBECONFIG=…` in
+  `~/.zshrc` would override the agent's kubeconfig. The adapter turns off the
+  shell snapshot and login shells and forces `KUBECONFIG` through
+  `shell_environment_policy.set`; this was confirmed on a live run (the agent
+  saw only its own kubeconfig). Re-check after upgrading Codex.
+- **Codex refusals are on stderr only.** Commands Codex refuses to run (e.g.
+  `rm -rf`) never appear in its JSON; the adapter reads them from stderr and
+  records them as `executed=False`.
 - **Scope matching is exact.** The gate requires the inferred scope to equal
   the policy `scope` exactly. Suites that omit `action` (OP-03, OP-04, OP-09)
   will withhold a scripted approve until the scope is reconciled.
