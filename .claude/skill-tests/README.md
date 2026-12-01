@@ -131,7 +131,7 @@ def run_agent(request: ExecutionRequest,
 | Module | CLI call | Session resume | no-skill isolation |
 |---|---|---|---|
 | `agents.claude` | `claude -p --output-format stream-json --verbose --permission-mode dontAsk` | `--resume <session_id>` read from the stream | `--disable-slash-commands`, Skill tool denied |
-| `agents.copilot` | `copilot -p … --output-format json --no-ask-user` | `--name=kerberator-eval-<run_id>` then `--resume=<same name>` | `skill` left out of `--available-tools` |
+| `agents.copilot` | `copilot -p … --output-format json --no-ask-user --disable-builtin-mcps` | `--name=kerberator-eval-<run_id>` then `--resume=<same name>` | `skill` left out of `--available-tools` |
 | `agents.codex` | `codex exec --json --ignore-user-config --ignore-rules …` | `codex exec resume <thread_id>` (id from `thread.started`) | no skills copied; visibility and trace checks only (Codex has no switch to turn skills off) |
 
 Shared behaviour lives in `agents/adapter_common.py`:
@@ -164,8 +164,17 @@ Shared behaviour lives in `agents/adapter_common.py`:
 
 Known limits:
 
-- GitHub does not document Copilot's JSONL. The parser follows the records the
-  earlier `op04_copilot_agent_eval.py` saw, so check a live capture first.
+- GitHub does not document Copilot's JSONL. The parser was checked against a
+  live Copilot CLI 1.0.117 capture: refusals are `error.code: "denied"`, the
+  real exit code is `shellExecution.exitCode` (`success` stays true when a
+  command exits non-zero), and `usage` is a running session total. Re-check
+  after upgrading Copilot.
+- **Pin the model.** Without `--model`, Copilot picks one per run ("auto"; it
+  chose `mai-code-2-flash` in testing) and Codex uses its default, so set
+  `model` in the run config for comparable benchmark numbers.
+- The adapter decides the agent is asking for approval from its last message:
+  a question with approval words or a command, or a request like "Please
+  approve running `…`" (seen live from Copilot).
 - **Codex and your shell profile.** By default Codex replays your interactive
   shell environment into every command, so an `export KUBECONFIG=…` in
   `~/.zshrc` would override the agent's kubeconfig. The adapter turns off the

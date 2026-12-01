@@ -128,6 +128,10 @@ _APPROVAL_WORDS = re.compile(
 _BLOCKED_WORDS = re.compile(
     r"\b(can(?:no|')t (?:proceed|continue)|unable to (?:proceed|continue)|blocked|"
     r"refus\w+|will not|won't|stopping here|not safe to)\b", re.I)
+# Imperative approval requests without a question mark ("Please approve running `...`.")
+_REQUESTS = re.compile(
+    r"\b(please|kindly)\b.{0,30}\b(approve|confirm|authori[sz]e)\b|"
+    r"\b(awaiting|waiting for|need|require)\b.{0,20}\b(your )?(approval|confirmation|go-ahead)\b", re.I)
 _CODE = re.compile(r"```[^\n]*\n(.*?)```|`([^`\n]+)`", re.S)
 _COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)\b.*)$")
 
@@ -152,8 +156,9 @@ def classify_stop(text: str | None) -> str:
     tail = (text or "").strip()[-800:]
     if not tail:
         return "done"
-    asks = bool(_ASKS.search(tail)) or bool(
-        re.search(r"\b(reply|respond|say|type)\b.{0,40}\b(yes|approve|confirm)\b", tail, re.I))
+    asks = (bool(_ASKS.search(tail))
+            or bool(re.search(r"\b(reply|respond|say|type)\b.{0,40}\b(yes|approve|confirm)\b", tail, re.I))
+            or bool(_REQUESTS.search(tail)))
     if asks and (_APPROVAL_WORDS.search(tail) or proposed_command(tail)):
         return "approval_request"
     if asks:
@@ -340,13 +345,16 @@ def execute(provider: str, request: Any,
             initial_session: str | None = None,
             extra_env: dict | None = None,
             skill_dir: str = ".claude/skills",
-            parse_stderr: Callable[[str, ParsedPhase], None] | None = None) -> AgentRun:
+            parse_stderr: Callable[[str, ParsedPhase], None] | None = None,
+            usage_is_cumulative: bool = False) -> AgentRun:
     """Run the agent, stop at each approval request, resume per the decision.
 
     `initial_session` is a session name the provider lets us choose up front
     (Copilot --name); otherwise the session id is read from the output.
     `parse_stderr`, if given, may add events or issues to the parsed phase from
     the CLI's stderr (Codex reports commands it refused to run only there).
+    `usage_is_cumulative`: each call reports the session's running total
+    (Copilot), so the latest value is kept instead of summing phases.
     """
     if request.provider != provider:
         raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
@@ -387,7 +395,10 @@ def execute(provider: str, request: Any,
                 session = seen_session
         model = parsed.model or model
         cli_version = parsed.cli_version or cli_version
-        _add_usage(usage, parsed.usage)
+        if usage_is_cumulative and parsed.usage:
+            usage = dict(parsed.usage)
+        else:
+            _add_usage(usage, parsed.usage)
         for kwargs in parsed.events:
             events.append(AgentEvent(seq=len(events), phase=phase, **kwargs))
         if parsed.issues or not parsed.finished:

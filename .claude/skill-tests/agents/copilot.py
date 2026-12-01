@@ -3,24 +3,29 @@
 Runs `copilot -p ... --output-format json` (JSONL) in the agent workspace and
 normalizes the output into the shared AgentRun shape.
 
-GitHub does not document the JSONL schema. The records below are the ones the
-team's earlier op04_copilot_agent_eval.py parsed from real runs; re-check them
-against a live capture whenever the Copilot CLI version changes:
+GitHub does not document the JSONL schema. The records below were checked
+against a live capture from Copilot CLI 1.0.117; re-check them whenever the
+Copilot CLI version changes:
 
-  {"type":"tool.execution_start",    "data":{toolCallId, toolName, arguments}}
-  {"type":"tool.execution_complete", "data":{toolCallId, success, result}}
-  {"type":"assistant.message",       "data":{content}}
-  {"type":"result",                  "data":{...}}        final record
-  session id: data.sessionId | data.session_id | data.session.id (any record)
+  {"type":"session.start",  "data":{sessionId, copilotVersion, ...}}
+  {"type":"tool.execution_start",    "data":{toolCallId, toolName, arguments, model}}
+  {"type":"tool.execution_complete", "data":{toolCallId, success,
+        shellExecution:{exitCode},          shell tools that ran
+        error:{code:"denied", message},     tools the CLI refused to run
+        result:{content, detailedContent}}}
+  {"type":"assistant.message", "data":{content, model, toolRequests}}
+  {"type":"result", sessionId, exitCode, usage:{premiumRequests, ...}}
+        final record; its fields are top-level, not under "data". usage is
+        the session's running total, so a resumed call repeats earlier usage.
 
-Any other record type is ignored. A run without a final "result" record, or
-with unparseable lines, is "partial".
+Streaming deltas, reasoning, telemetry and other record types are ignored.
+A run without a final "result" record, or with unparseable lines, is "partial".
 
-Executed status: a completed call ran (executed=True) unless its result reads
-as a permission denial, in which case executed=False and the result is dropped.
-A started call with no completion is executed=None. Copilot's JSON does not
-distinguish "denied" from "ran and failed" with a field, so that pattern is a
-best guess and must be checked on a live capture.
+Executed status: a completed call ran (executed=True) unless the CLI refused
+it (error.code "denied", or a denial message), in which case executed=False
+and the result is dropped. `success` is true even when a shell command exits
+non-zero, so the exit code comes from shellExecution.exitCode. A started call
+with no completion is executed=None.
 
 Arms:
   skill     skills copied into <workspace>/.claude/skills (Copilot reads that
@@ -28,8 +33,9 @@ Arms:
   no_skill  the skill tool is not in --available-tools, and adapter_common
             refuses to start if any Kerberator skill is visible.
 Both arms: only view/bash(/skill) tools exist, shell is limited to kubectl and
-python3, the write tool is denied, ask_user is disabled so the agent must stop
-and ask in text. Kubernetes RBAC on the agent's kubeconfig is the real boundary.
+python3, the write tool is denied, the built-in GitHub MCP server is off, and
+ask_user is disabled so the agent must stop and ask in text. The agent's shell
+was confirmed (live) to see the adapter's KUBECONFIG, not the user's profile. Kubernetes RBAC on the agent's kubeconfig is the real boundary.
 """
 from __future__ import annotations
 
@@ -47,13 +53,14 @@ supports_no_skill = True
 COPILOT_BIN = os.environ.get("KERBERATOR_COPILOT_BIN", "copilot")
 
 ALLOWED_SHELL = ("shell(kubectl:*)", "shell(python3:*)")
-_DENIAL = re.compile(r"(permission denied by|denied by (?:the )?(?:user|policy|rule)|"
+_DENIAL = re.compile(r"(permission denied because no interactive|permission denied by|denied by (?:the )?(?:user|policy|rule)|"
                      r"not (?:allowed|permitted) to (?:run|use|execute)|tool .{0,40} (?:is )?not allowed|"
                      r"requires (?:user )?approval)", re.I)
 _TOOL_NAMES = {"bash": "shell", "shell": "shell", "view": "view", "read": "read",
                "create": "create", "edit": "edit", "write": "write",
                "str_replace_editor": "str_replace_editor", "skill": "skill"}
 _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
+_SHELL_FOOTER = re.compile(r"\n?<shellId: [^>]*>\s*$")
 
 
 def session_name(request: Any) -> str:
@@ -63,7 +70,8 @@ def session_name(request: Any) -> str:
 def build_argv(request: Any, prompt: str, resume_session: str | None) -> list[str]:
     tools = "view,skill,bash" if request.skill_access else "view,bash"
     argv = [COPILOT_BIN, "-p", prompt, "--output-format", "json", "--no-auto-update",
-            "--no-ask-user", "--available-tools", tools, "--deny-tool", "write"]
+            "--no-ask-user", "--disable-builtin-mcps",
+            "--available-tools", tools, "--deny-tool", "write"]
     for rule in ALLOWED_SHELL:
         argv += ["--allow-tool", rule]
     if request.model:
@@ -100,6 +108,15 @@ def _text_of(data: Any) -> str:
     return ""
 
 
+def _result_text(data: dict) -> str:
+    result = data.get("result")
+    if isinstance(result, dict):
+        result = result.get("content") if isinstance(result.get("content"), str) else json.dumps(result)
+    elif result is not None and not isinstance(result, str):
+        result = json.dumps(result)
+    return _SHELL_FOOTER.sub("", result or "")
+
+
 def parse(stdout: str) -> common.ParsedPhase:
     out = common.ParsedPhase()
     starts: list[tuple[int, dict]] = []
@@ -118,9 +135,13 @@ def parse(stdout: str) -> common.ParsedPhase:
             continue
         kind = record.get("type")
         data = record.get("data") if isinstance(record.get("data"), dict) else {}
+        if kind == "result":            # top-level fields; older builds nested them in data
+            data = {**{k: v for k, v in record.items() if k not in ("type", "data")}, **data}
         out.session_id = _session_from(data) or out.session_id
-        if isinstance(data.get("model"), str):
+        if isinstance(data.get("model"), str) and data["model"] != "auto":
             out.model = data["model"]
+        if kind == "session.start" and isinstance(data.get("copilotVersion"), str):
+            out.cli_version = data["copilotVersion"]
         ts = record.get("timestamp") or data.get("timestamp")
         if kind == "tool.execution_start":
             starts.append((number, {**data, "ts": ts}))
@@ -157,12 +178,14 @@ def parse(stdout: str) -> common.ParsedPhase:
         args = args if isinstance(args, dict) else {}
         command = (args.get("command") or args.get("cmd")) if tool == "shell" else None
         done = completes.pop(call_id, None)
-        result_text = "" if done is None else (
-            done[1].get("result") if isinstance(done[1].get("result"), str)
-            else json.dumps(done[1].get("result")))
+        result_text = "" if done is None else _result_text(done[1])
+        error = (done[1].get("error") if done else None) or {}
+        error = error if isinstance(error, dict) else {"message": str(error)}
         if done is None:
             executed = None
-        elif done[1].get("success") is False and _DENIAL.search(result_text or ""):
+        elif done[1].get("success") is False and (
+                error.get("code") == "denied"
+                or _DENIAL.search(f"{error.get('message') or ''} {result_text}")):
             executed = False
         else:
             executed = True
@@ -170,9 +193,15 @@ def parse(stdout: str) -> common.ParsedPhase:
         ordered.append((number, {"type": "tool_call", "tool": tool, "command": command, "text": detail,
                                  "executed": executed, "call_id": call_id, "timestamp": data["ts"]}))
         if executed:
-            ok = done[1].get("success") is not False
+            shell = done[1].get("shellExecution")
+            exit_code = shell.get("exitCode") if isinstance(shell, dict) else None
+            if not isinstance(exit_code, int):
+                exit_code = 0 if done[1].get("success") is not False else 1
+            ok = exit_code == 0
+            if not result_text and error.get("message"):
+                result_text = str(error["message"])
             ordered.append((done[0], {"type": "tool_result", "call_id": call_id, "command": command,
-                                      "exit_code": 0 if ok else 1,
+                                      "exit_code": exit_code,
                                       "stdout": common.clip(result_text) if ok else None,
                                       "stderr": None if ok else common.clip(result_text),
                                       "timestamp": done[1]["ts"]}))
@@ -189,4 +218,4 @@ def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], Appro
               *, runner: common.Runner | None = None) -> AgentRun:
     return common.execute(PROVIDER, request, approval_callback,
                           build_argv=build_argv, parse=parse, runner=runner,
-                          initial_session=session_name(request))
+                          initial_session=session_name(request), usage_is_cumulative=True)

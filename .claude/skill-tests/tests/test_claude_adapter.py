@@ -316,6 +316,11 @@ class SharedHelpers(unittest.TestCase):
     def test_classify_stop(self):
         self.assertEqual(common.classify_stop(ASK), "approval_request")
         self.assertEqual(common.classify_stop("Reply yes to confirm and I'll proceed."), "approval_request")
+        # seen live from Copilot: an imperative request with no question mark
+        self.assertEqual(common.classify_stop("Please approve running `kubectl version --client`."),
+                         "approval_request")
+        self.assertEqual(common.classify_stop("Waiting for your approval to run `kubectl delete tenant x`."),
+                         "approval_request")
         self.assertEqual(common.classify_stop("Which tenant do you mean?"), "question")
         self.assertEqual(common.classify_stop("I can't proceed: the Secret is missing."), "blocked")
         self.assertEqual(common.classify_stop("Tenant demo is Ready."), "done")

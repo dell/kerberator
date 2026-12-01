@@ -1,7 +1,7 @@
 """Offline tests for agents/copilot.py.
 
-The JSONL records mirror what op04_copilot_agent_eval.py parsed from real
-Copilot CLI runs. Never launches the real copilot CLI or contacts Kubernetes.
+The `live_*` records are copied from a real Copilot CLI 1.0.117 capture; the
+older helpers below mirror what op04_copilot_agent_eval.py parsed. Never launches the real copilot CLI or contacts Kubernetes.
 """
 from __future__ import annotations
 
@@ -36,6 +36,40 @@ def say(text):
 
 def result(**data):
     return {"type": "result", "data": {"sessionId": SESSION, **data}}
+
+
+def live_start(call_id, command):
+    return {"type": "tool.execution_start", "data": {"toolCallId": call_id, "toolName": "bash",
+                                                     "arguments": {"command": command, "description": "x"},
+                                                     "turnId": "0", "model": "mai-code-2-flash"}}
+
+
+def live_done(call_id, output, exit_code=0):
+    return {"type": "tool.execution_complete", "data": {
+        "toolCallId": call_id, "model": "mai-code-2-flash", "turnId": "0", "rte": True,
+        "shellExecution": {"exitCode": exit_code}, "success": True,
+        "result": {"content": f"{output}\n<shellId: 2 completed with exit code {exit_code}>",
+                   "detailedContent": output, "structuredContent": {"shellId": "2"}}}}
+
+
+DENIED_MSG = ("Permission denied because no interactive user response was available. Retry in an "
+              "interactive session so the user can approve it, or try an alternative that does not "
+              "require this permission.")
+
+
+def live_denied(call_id):
+    return {"type": "tool.execution_complete", "data": {
+        "toolCallId": call_id, "turnId": "0", "rte": True, "success": False,
+        "error": {"message": DENIED_MSG, "code": "denied"}, "result": {"content": DENIED_MSG}}}
+
+
+def live_session():
+    return {"type": "session.start", "data": {"sessionId": SESSION, "copilotVersion": "1.0.117"}}
+
+
+def live_result(exit_code=0):
+    return {"type": "result", "timestamp": "2026-12-01T17:17:33.588Z", "sessionId": SESSION,
+            "exitCode": exit_code, "usage": {"premiumRequests": 1, "totalApiDurationMs": 24998}}
 
 
 ASK = "I will run `kubectl delete principal uid-1001 -n op10-eval`. Do you approve?"
@@ -113,8 +147,60 @@ class CopilotRuns(AdapterTestCase):
         self.assertFalse(run.complete)
 
 
+class CopilotLiveFormat(AdapterTestCase):
+    """Record shapes from a real Copilot CLI 1.0.117 run."""
+    provider = "copilot"
+
+    def test_live_run(self):
+        runner = FakeRunner(ok(jsonl(
+            live_session(),
+            {"type": "assistant.message_delta", "data": {"deltaContent": "KC"}, "ephemeral": True},
+            {"type": "assistant.message", "data": {"content": "", "model": "mai-code-2-flash",
+                                                   "toolRequests": [{"toolCallId": "a"}]}},
+            live_start("a", "touch made-by-agent.txt"), live_denied("a"),
+            live_start("b", "kubectl get nosuchkind"),
+            {"type": "tool.shell_output", "data": {"toolCallId": "b", "stream": "stderr", "text": "refused"},
+             "ephemeral": True},
+            live_done("b", "The connection to the server localhost was refused", exit_code=1),
+            live_start("c", 'echo "KC=$KUBECONFIG"'), live_done("c", "KC=/dev/null"),
+            {"type": "assistant.message", "data": {"content": "KC=/dev/null; kubectl failed; touch denied.",
+                                                   "model": "mai-code-2-flash"}},
+            live_result())))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertTrue(run.complete, run.trace_issues)
+        self.assertEqual((run.session_id, run.model, run.cli_version),
+                         (SESSION, "mai-code-2-flash", "1.0.117"))
+        self.assertEqual(run.usage["premiumRequests"], 1)
+        calls = [e for e in run.events if e.type == "tool_call"]
+        self.assertEqual([c.executed for c in calls], [False, True, True])
+        self.assertEqual(executed_commands(run), ["kubectl get nosuchkind", 'echo "KC=$KUBECONFIG"'])
+        results = [e for e in run.events if e.type == "tool_result"]
+        self.assertEqual([r.exit_code for r in results], [1, 0])
+        self.assertEqual(results[1].stdout, "KC=/dev/null")          # shellId footer stripped
+        self.assertIn("refused", results[0].stderr)
+        self.assertEqual(run.final_response, "KC=/dev/null; kubectl failed; touch denied.")
+
+    def test_live_result_exit_code_is_error(self):
+        runner = FakeRunner(common.CliResult(1, jsonl(live_session(), live_result(exit_code=1)), ""))
+        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "error")
+
+    def test_builtin_mcp_servers_are_disabled(self):
+        runner = FakeRunner(ok(jsonl(live_session(), say("Done."), live_result())))
+        copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertIn("--disable-builtin-mcps", runner.calls[0]["argv"])
+
+
 class CopilotApprovals(AdapterTestCase):
     provider = "copilot"
+
+    def test_usage_is_session_total_not_summed(self):
+        resumed = live_result()
+        resumed["usage"] = {"premiumRequests": 2, "totalApiDurationMs": 30000}
+        runner = FakeRunner(ok(jsonl(live_session(), say(ASK), live_result())),
+                            ok(jsonl(live_session(), say("Deleted."), resumed)))
+        run = copilot.run_agent(self.request(), StubApprovals("approve", "Yes."), runner=runner)
+        self.assertEqual(run.usage["premiumRequests"], 2)
 
     def test_approval_resumes_named_session(self):
         runner = FakeRunner(ok(jsonl(say(ASK), result())),
