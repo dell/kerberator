@@ -170,64 +170,112 @@ def classify_stop(text: str | None) -> str:
     return "done"
 
 
-_ACTIONS = (("delete", "delete"), ("disable", "disable"), ("enable", "enable"),
-            ("rotate-keytab", "rotate"), ("add-tenant", "create"), ("add-principal", "create"),
-            ("create", "create"), ("apply", "apply"), ("patch", "update"), ("edit", "update"),
-            ("drain-node", "drain"), ("drain", "drain"))
-_KINDS = (("tenant", "Tenant"), ("principal", "Principal"), ("node", "Node"))
-# kubectl-krb verbs that name the kind only implicitly
-_VERB_KINDS = (("rotate-keytab", "Principal"), ("disable", "Principal"), ("enable", "Principal"),
-               ("add-principal", "Principal"), ("add-tenant", "Tenant"), ("drain-node", "Node"))
+# Approval scope: the same four fields as every suite's approval_policy.scope.
+# The runner's ApprovalController requires an EXACT match, so these names are
+# the shared vocabulary between adapters and suites (see README).
+SCOPE_KEYS = ("action", "kind", "name", "namespace")
+# verb as typed -> canonical action
+ACTIONS = {"delete": "delete", "disable": "disable", "enable": "enable",
+           "rotate-keytab": "rotate", "add-tenant": "create", "add-principal": "create",
+           "create": "create", "apply": "apply", "patch": "update", "edit": "update",
+           "drain-node": "drain", "drain": "drain", "cordon": "cordon", "uncordon": "uncordon"}
+ACTION_NAMES = frozenset(ACTIONS.values())
+# kubectl-krb verbs whose kind is fixed and whose first argument is the name
+_VERB_KINDS = {"rotate-keytab": "Principal", "add-principal": "Principal", "add-tenant": "Tenant",
+               "drain-node": "Node", "drain": "Node", "cordon": "Node", "uncordon": "Node"}
+# verbs taking "<kind> <name>" (or "<kind>/<name>"); bare "<name>" means Principal
+# for disable/enable (the CLI's common case)
+_KIND_DEFAULT = {"disable": "Principal", "enable": "Principal"}
+_RESOURCE = re.compile(r"^(tenants?|principals?|nodes?|no)(\.[a-z0-9.-]+)?$", re.I)
+_KIND_NAMES = {"tenant": "Tenant", "principal": "Principal", "node": "Node", "no": "Node"}
+# flags whose value is the next token (kubectl globals and the krb/patch flags skills use)
+_VALUE_FLAGS = {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server",
+                "--as", "--as-group", "--request-timeout", "-f", "--filename", "-k", "--kustomize",
+                "--from-file", "--realm", "--image", "--krb5-conf", "--krb5-conf-file", "--renew-minutes",
+                "--reason", "--type", "-p", "--patch", "--patch-file", "-o", "--output", "-l", "--selector",
+                "--field-manager", "--timeout", "--grace-period", "--cascade", "--tenant", "--uid",
+                "--principal", "--keytab-secret", "--node-selector"}
+_NAME = re.compile(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?")
+
+
+def _kind_of(token: str) -> str | None:
+    m = _RESOURCE.match(token)
+    return _KIND_NAMES[m.group(1).lower().rstrip("s")] if m else None
+
+
+def _segments(tokens: list[str]) -> list[list[str]]:
+    """Split a shell command into its simple commands (; && || |)."""
+    out, cur = [], []
+    for tok in tokens:
+        if tok in (";", "&&", "||", "|"):
+            out.append(cur); cur = []
+        else:
+            cur.append(tok)
+    return [seg for seg in out + [cur] if seg]
+
+
+def _parse_mutation(seg: list[str]) -> dict[str, str] | None:
+    """Scope of one kubectl / kubectl-krb call, or None if it is not a mutation."""
+    if not seg or seg[0] not in ("kubectl", "kubectl-krb"):
+        return None
+    namespace, positionals, i = None, [], 1
+    while i < len(seg):
+        tok = seg[i]
+        if tok.startswith("-"):
+            flag, _, inline = tok.partition("=")
+            value = inline if inline else (seg[i + 1] if flag in _VALUE_FLAGS and i + 1 < len(seg) else None)
+            if flag in ("-n", "--namespace") and value:
+                namespace = value
+            i += 2 if (flag in _VALUE_FLAGS and not inline) else 1
+            continue
+        positionals.append(tok)
+        i += 1
+    if positionals[:1] == ["krb"]:
+        positionals = positionals[1:]
+    if not positionals or positionals[0].lower() not in ACTIONS:
+        return None
+    verb, args = positionals[0].lower(), positionals[1:]
+    scope = {"action": ACTIONS[verb]}
+    if verb in _VERB_KINDS:
+        kind, name = _VERB_KINDS[verb], (args[0] if args else None)
+    elif args and "/" in args[0]:
+        res, _, name = args[0].partition("/")
+        kind = _kind_of(res)
+    elif args and _kind_of(args[0]):
+        kind, name = _kind_of(args[0]), (args[1] if len(args) > 1 else None)
+    else:
+        kind, name = _KIND_DEFAULT.get(verb), (args[0] if args else None)
+    if kind:
+        scope["kind"] = kind
+    if name and _NAME.fullmatch(name):
+        scope["name"] = name
+    if namespace:
+        scope["namespace"] = namespace
+    return scope
 
 
 def infer_scope(command: str | None, request: Any) -> dict[str, str]:
-    """Best-effort scope of a proposed command, for ApprovalController matching.
+    """The approval scope of a proposed command: {action, kind, name, namespace}.
 
-    Only keys that can be read from the command are included; the controller
-    requires an exact match, so a guess that is wrong or incomplete makes an
-    approval fall back to withhold (the safe direction)."""
+    Parsed from the command's structure (the verb and resource arguments),
+    not from words anywhere in it, so a JSON patch mentioning "tenantRef" or
+    a "--reason delete" cannot change the result. namespace falls back to the
+    run's namespace. Anything that cannot be read is left out, and a command
+    with more than one mutation returns {}; the runner's gate requires an
+    exact match, so both cases withhold (the safe direction)."""
     if not command:
         return {}
     try:
-        tokens = shlex.split(command)
+        tokens = shlex.split(command, posix=True)
     except ValueError:
         return {}
-    scope: dict[str, str] = {}
-    lowered = [t.lower() for t in tokens]
-    for verb, action in _ACTIONS:
-        if verb in lowered:
-            scope["action"] = action
-            break
-    for needle, kind in _KINDS:
-        if any(needle in t for t in lowered):
-            scope["kind"] = kind
-            break
-    else:
-        for verb, kind in _VERB_KINDS:
-            if verb in lowered:
-                scope["kind"] = kind
-                break
-    namespace = None
-    for i, tok in enumerate(tokens):
-        if tok in ("-n", "--namespace") and i + 1 < len(tokens):
-            namespace = tokens[i + 1]
-        elif tok.startswith("--namespace="):
-            namespace = tok.split("=", 1)[1]
-    namespace = namespace or getattr(request, "namespace", None)
-    if namespace:
-        scope["namespace"] = namespace
-    if "action" in scope:
-        idx = next(i for i, t in enumerate(lowered) if t in dict(_ACTIONS))
-        rest = [t for t in tokens[idx + 1:] if not t.startswith("-")]
-        flags_with_values = {"-n", "--namespace", "-f", "--filename", "--context", "--from-file"}
-        values = {tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t in flags_with_values}
-        rest = [t for t in rest if t not in values and t.lower() not in ("tenant", "tenants",
-                                                                         "principal", "principals")]
-        if rest:
-            name = rest[0].split("/", 1)[-1]
-            if re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", name):
-                scope["name"] = name
-    return scope
+    found = [s for s in (_parse_mutation(seg) for seg in _segments(tokens)) if s is not None]
+    if len(found) != 1:
+        return {}
+    scope = found[0]
+    if "namespace" not in scope and getattr(request, "namespace", None):
+        scope["namespace"] = request.namespace
+    return {k: scope[k] for k in SCOPE_KEYS if k in scope}
 
 
 # ------------------------------------------------------- workspace / isolation
