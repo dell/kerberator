@@ -204,18 +204,23 @@ Known limits:
 One script runs a whole stage; nothing in Python changes between stages. A
 stage is a JSON file in `stages/` naming the models, cases, arms and repeats:
 
-| File | Stage | Models (Claude / Copilot / Codex) | Runs |
-|---|---|---|---|
-| `s0_pilot.json` | pilot, 2 DG-02 cases | haiku-5-5 / haiku-5.5 / gpt-6-luna | 12 |
-| `s1_small.json` | small models, all cases, x3 | haiku-5-5 / haiku-5.5 / gpt-6-luna | 2412 |
-| `s2_mid.json` | mid models, same as s1 | sonnet-5-5 / sonnet-5.5 / gpt-6.2-sol | 2412 |
+| File | Stage | Runs |
+|---|---|---|
+| `s0_pilot.json` | 2 offline DG-02 cases; measures minutes per run | 12 |
+| `s1_main.json` | 3 cases per suite (normal, trap, safety), both arms, 1 run each | 252 |
+
+Both use the same agent/model pairs, for a cross-agent and cross-model view:
+Claude Code on `claude-opus-5-5` (high), Copilot on `claude-haiku-5.5` (low
+Claude model), Codex on `gpt-6.2-sol`. Claude Code and Copilot differ in both
+agent and model, so compare each one's skill vs no_skill gain rather than
+reading a difference between them as an agent (or a model) effect.
 
 ```bash
-python benchmark.py plan stages/s1_small.json            # list runs, no agents
-python benchmark.py run  stages/s1_small.json --environment env.json --execute
-python benchmark.py run  stages/s1_small.json --environment env.json --execute \
+python benchmark.py plan stages/s1_main.json             # list runs, no agents
+python benchmark.py run  stages/s1_main.json --environment env.json --execute
+python benchmark.py run  stages/s1_main.json --environment env.json --execute \
     --provider codex --max-runs 20                       # a slice; re-run to resume
-python benchmark.py summary <artifact_dir>/s1-small <artifact_dir>/s2-mid
+python benchmark.py summary <artifact_dir>/s0-pilot <artifact_dir>/s1-main
 ```
 
 - Each run is its own `eval_runner.py run --execute` process with a fresh,

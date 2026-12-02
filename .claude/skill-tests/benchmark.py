@@ -2,16 +2,16 @@
 """Run one benchmark stage: every case x agent x arm x repeat, through eval_runner.
 
 A stage is a JSON file (see stages/). Nothing in Python changes between stages;
-to go from the small models to the mid models, run the next stage file.
+to run a different set of models or cases, write a new stage file.
 
     # 1. See what a stage would run (no agents, no cluster):
-    python benchmark.py plan stages/s1_small.json
+    python benchmark.py plan stages/s1_main.json
 
     # 2. Run it (resumable: finished runs are skipped on re-run):
-    python benchmark.py run stages/s1_small.json --environment env.json --execute
+    python benchmark.py run stages/s1_main.json --environment env.json --execute
 
     # 3. Compare stages:
-    python benchmark.py summary <artifact_dir>/s1-small <artifact_dir>/s2-mid
+    python benchmark.py summary <artifact_dir>/s0-pilot <artifact_dir>/s1-main
 
 Each run is a separate `eval_runner.py run --execute` process, so every
 safety check in the runner applies unchanged. Per run, this script:

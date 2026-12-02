@@ -1,12 +1,26 @@
 {
   "stage": "s0-pilot",
-  "description": "Pilot: catch setup problems cheaply before a full stage. Small models, two offline DG-02 cases, one run each.",
+  "description": "Pilot: same agents and models as s1-main on two offline DG-02 cases, to catch setup problems and measure minutes per run.",
   "repeats": 1,
-  "arms": ["skill", "no_skill"],
+  "arms": [
+    "skill",
+    "no_skill"
+  ],
   "providers": {
-    "claude":  {"model": "claude-haiku-5-5"},
-    "copilot": {"model": "claude-haiku-5.5"},
-    "codex":   {"model": "gpt-6-luna"}
+    "claude": {
+      "model": "claude-opus-5-5"
+    },
+    "copilot": {
+      "model": "claude-haiku-5.5"
+    },
+    "codex": {
+      "model": "gpt-6.2-sol"
+    }
   },
-  "suites": {"dg02_auth_failure": ["dg02-01-healthy", "dg02-02-kdc-down"]}
+  "suites": {
+    "dg02_auth_failure": [
+      "dg02-01-healthy",
+      "dg02-05-wrong-keytab"
+    ]
+  }
 }

@@ -80,12 +80,15 @@ class PlanTests(unittest.TestCase):
 
     def test_shipped_stage_files_are_valid_and_comparable(self):
         stages = {p.name: bm.load_plan(p) for p in sorted((HERE / "stages").glob("*.json"))}
-        self.assertIn("s1_small.json", stages)
-        s1, s2 = stages["s1_small.json"], stages["s2_mid.json"]
-        # Only the models may differ between the small and mid stages.
-        for key in ("repeats", "arms", "suites"):
-            self.assertEqual(s1[key], s2[key], key)
-        self.assertEqual(s1["providers"].keys(), s2["providers"].keys())
+        main, pilot = stages["s1_main.json"], stages["s0_pilot.json"]
+        # The pilot must exercise exactly the agents and models of the main stage.
+        self.assertEqual(pilot["providers"], main["providers"])
+        self.assertEqual(set(main["providers"]), set(bm.PROVIDERS))
+        self.assertEqual(sorted(main["arms"]), sorted(bm.ARMS))
+        # Every suite is covered, three cases each.
+        self.assertEqual(sorted(main["suites"]), bm.all_suites())
+        self.assertTrue(all(len(c) == 3 for c in main["suites"].values()))
+        bm.resolve_cases(main)                                # every case id exists
 
 
 class RunTests(unittest.TestCase):
