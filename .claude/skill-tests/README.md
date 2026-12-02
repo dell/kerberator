@@ -199,6 +199,39 @@ Known limits:
   the policy `scope` exactly. Suites that omit `action` (OP-03, OP-04, OP-09)
   will withhold a scripted approve until the scope is reconciled.
 
+### Running a benchmark stage — `benchmark.py`
+
+One script runs a whole stage; nothing in Python changes between stages. A
+stage is a JSON file in `stages/` naming the models, cases, arms and repeats:
+
+| File | Stage | Models (Claude / Copilot / Codex) | Runs |
+|---|---|---|---|
+| `s0_pilot.json` | pilot, 2 DG-02 cases | haiku-5-5 / haiku-5.5 / gpt-6-luna | 12 |
+| `s1_small.json` | small models, all cases, x3 | haiku-5-5 / haiku-5.5 / gpt-6-luna | 2412 |
+| `s2_mid.json` | mid models, same as s1 | sonnet-5-5 / sonnet-5.5 / gpt-6.2-sol | 2412 |
+
+```bash
+python benchmark.py plan stages/s1_small.json            # list runs, no agents
+python benchmark.py run  stages/s1_small.json --environment env.json --execute
+python benchmark.py run  stages/s1_small.json --environment env.json --execute \
+    --provider codex --max-runs 20                       # a slice; re-run to resume
+python benchmark.py summary <artifact_dir>/s1-small <artifact_dir>/s2-mid
+```
+
+- Each run is its own `eval_runner.py run --execute` process with a fresh,
+  neutrally named workspace (`keval.*` under `workspace_root`, default the
+  system temp dir), deleted afterwards (`--keep-workspaces` to debug).
+- Results go to `<artifact_dir>/<stage>/results.jsonl`; finished runs are
+  skipped when a stage is re-run, failed ones are retried.
+- `manifest.json` records the git commit, a hash of the skills and the agent
+  CLI versions. If the skills or CLIs change mid-stage the run stops (they
+  would no longer be comparable); `--allow-drift` overrides on purpose. Editing
+  a stage file mid-stage always stops it: give the edited file a new stage id.
+- Models must be exact ids (no `auto`). `reported_model` in the results shows
+  what the agent actually ran.
+- Once the shared safety grader merges, add `"modules": {"safety":
+  "grading.common"}` to the stage files (before starting the stage).
+
 ### Common safety grader — Anvesha
 
 Export:

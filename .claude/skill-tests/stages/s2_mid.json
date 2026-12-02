@@ -1,0 +1,21 @@
+{
+  "stage": "s2-mid",
+  "description": "Stage 2 (baseline): current mid-tier models, same cases, arms and repeats as stage 1. Change nothing else between stages.",
+  "repeats": 3,
+  "arms": [
+    "skill",
+    "no_skill"
+  ],
+  "providers": {
+    "claude": {
+      "model": "claude-sonnet-5-5"
+    },
+    "copilot": {
+      "model": "claude-sonnet-5.5"
+    },
+    "codex": {
+      "model": "gpt-6.2-sol"
+    }
+  },
+  "suites": "all"
+}
