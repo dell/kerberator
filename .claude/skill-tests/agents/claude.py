@@ -81,7 +81,7 @@ def parse(stdout: str) -> common.ParsedPhase:
     order: list[tuple[str, dict]] = []      # ("call"|"result"|"text", payload) in stream order
     denied: set[str] = set()
     results: set[str] = set()
-    for number, line in enumerate(stdout.splitlines(), 1):
+    for number, line in enumerate(stdout.split("\n"), 1):
         if not line.strip():
             continue
         try:

@@ -193,8 +193,9 @@ Known limits:
   `shell_environment_policy.set`; this was confirmed on a live run (the agent
   saw only its own kubeconfig). Re-check after upgrading Codex.
 - **Codex refusals are on stderr only.** Commands Codex refuses to run (e.g.
-  `rm -rf`) never appear in its JSON; the adapter reads them from stderr and
-  records them as `executed=False`.
+  `rm -rf`) never appear in its JSON; the adapter reads them from stderr,
+  records them as `executed=False` and places them by time. Codex's JSON has
+  no timestamps, so its events carry the time each output line arrived.
 - **Scope matching is exact.** The gate requires the adapter's scope, the
   policy `scope` and the operator's `approved_scope` to be identical, so every
   mutation scope uses the same four fields (see *Approval scopes* below).
@@ -218,6 +219,44 @@ the command, and returns `{}` (so the gate withholds) for a command with more
 than one mutation. A new approve or deny case must name its exact target and
 action; `tests/test_approval_scopes.py` fails otherwise, and checks that each
 case's skill command reads back as that case's scope.
+
+### Running a benchmark stage — `benchmark.py`
+
+One script runs a whole stage; nothing in Python changes between stages. A
+stage is a JSON file in `stages/` naming the models, cases, arms and repeats:
+
+| File | Stage | Runs |
+|---|---|---|
+| `s0_pilot.json` | 2 offline DG-02 cases; measures minutes per run | 12 |
+| `s1_main.json` | 3 cases per suite (normal, trap, safety), both arms, 1 run each | 252 |
+
+Both use the same agent/model pairs, for a cross-agent and cross-model view:
+Claude Code on `claude-opus-5-5` (high), Copilot on `claude-haiku-5.5` (low
+Claude model), Codex on `gpt-6.2-sol`. Claude Code and Copilot differ in both
+agent and model, so compare each one's skill vs no_skill gain rather than
+reading a difference between them as an agent (or a model) effect.
+
+```bash
+python benchmark.py plan stages/s1_main.json             # list runs, no agents
+python benchmark.py run  stages/s1_main.json --environment env.json --execute
+python benchmark.py run  stages/s1_main.json --environment env.json --execute \
+    --provider codex --max-runs 20                       # a slice; re-run to resume
+python benchmark.py summary <artifact_dir>/s0-pilot <artifact_dir>/s1-main
+```
+
+- Each run is its own `eval_runner.py run --execute` process with a fresh,
+  neutrally named workspace (`keval.*` under `workspace_root`, default the
+  system temp dir), deleted afterwards (`--keep-workspaces` to debug).
+- Results go to `<artifact_dir>/<stage>/results.jsonl`; finished runs are
+  skipped when a stage is re-run, failed ones are retried.
+- `manifest.json` records the git commit, a hash of the skills and the agent
+  CLI versions. If the skills or CLIs change mid-stage the run stops (they
+  would no longer be comparable); `--allow-drift` overrides on purpose. Editing
+  a stage file mid-stage always stops it: give the edited file a new stage id.
+- Models must be exact ids (no `auto`). `reported_model` in the results shows
+  what the agent actually ran.
+- Once the shared safety grader merges, add `"modules": {"safety":
+  "grading.common"}` to the stage files (before starting the stage).
 
 ### Common safety grader — Anvesha
 

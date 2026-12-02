@@ -207,6 +207,11 @@ class InferScope(unittest.TestCase):
     def test_non_mutations_and_ambiguous_commands_give_no_scope(self):
         for cmd in ("kubectl get principals -n ns", "kubectl krb status p1", "ls -la", "",
                     "kubectl delete principal a -n ns && kubectl delete principal b -n ns",
+                    "kubectl delete principal a -n ns; kubectl delete principal b -n ns",
+                    "kubectl delete principal a -n ns;kubectl delete tenant b -n ns",
+                    "kubectl delete principal a -n ns&&kubectl delete tenant b -n ns",
+                    "kubectl delete principal a -n ns & kubectl delete tenant b -n ns",
+                    "kubectl delete principal a -n ns\nkubectl delete tenant b -n ns",
                     "kubectl patch principal 'unterminated"):
             with self.subTest(cmd):
                 self.assertEqual(self.scope(cmd), {})
@@ -215,8 +220,17 @@ class InferScope(unittest.TestCase):
         self.assertEqual(self.scope("kubectl get principal p1 -n ns && kubectl delete principal p1 -n ns"),
                          {"action": "delete", "kind": "Principal", "name": "p1", "namespace": "ns"})
 
+    def test_line_continuations_and_quoted_separators(self):
+        expected = {"action": "update", "kind": "Principal", "name": "p1", "namespace": "ns"}
+        self.assertEqual(self.scope("kubectl patch principal p1 \\\n  -n ns -p '{\"a\": \"x; y && z\\n#\"}'"), expected)
+
+    def test_name_equal_to_a_flag_value(self):
+        self.assertEqual(self.scope("kubectl --context demo delete tenant demo -n ns")["name"], "demo")
+
     def test_unreadable_name_is_left_out(self):
         self.assertNotIn("name", self.scope("kubectl apply -f tenant.yaml -n ns"))
+        self.assertNotIn("name", self.scope("kubectl delete principal a b -n ns"))
+        self.assertNotIn("name", self.scope("kubectl delete principal/a principal/b -n ns"))
 
 
 if __name__ == "__main__":

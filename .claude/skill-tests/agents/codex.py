@@ -21,7 +21,8 @@ an item that started but never completed is executed=None.
 
 Codex refuses some commands before running them (e.g. `rm -rf`) and reports
 that ONLY on stderr ("... Rejected(`<cmd>` rejected: <reason>)"); those are
-read from stderr and recorded as executed=False shell calls.
+read from stderr and recorded as executed=False shell calls, placed by time.
+Codex's JSON has no timestamps, so events carry the time their line arrived.
 
 Isolation and safety, both arms:
   * `--ignore-user-config` and `--ignore-rules`: the user's ~/.codex config
@@ -46,6 +47,7 @@ Kubernetes RBAC on the agent's kubeconfig is the real mutation boundary.
 """
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 import re
@@ -66,6 +68,7 @@ DISABLED_FEATURES = ("shell_snapshot", "apps", "plugins", "browser_use", "comput
 _SHELLS = re.compile(r"(?:^|/)(?:ba|z|da|k)?sh$")
 _REJECTED = re.compile(r"Rejected\(\\*\"`(?P<cmd>.+?)` rejected: (?P<why>[^\"\\\n]*)")
 _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,99}")
+_LOG_TIME = re.compile(r"\s*(\d{4}-\d\d-\d\dT[\d:.]+Z)\s")
 _IGNORED_ITEMS = {"reasoning", "todo_list"}
 
 
@@ -123,7 +126,7 @@ def parse(stdout: str) -> common.ParsedPhase:
     started: dict[str, tuple[int, dict]] = {}
     completed: dict[str, tuple[int, dict]] = {}
     texts: list[tuple[int, str]] = []
-    for number, line in enumerate(stdout.splitlines(), 1):
+    for number, line in enumerate(stdout.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -164,7 +167,8 @@ def parse(stdout: str) -> common.ParsedPhase:
         elif kind == "error":
             out.issues.append(f"line {number}: error: {common.clip(record.get('message'), 300)}")
 
-    ordered: list[tuple[int, dict]] = [(n, {"type": "agent_message", "text": t}) for n, t in texts]
+    ordered: list[tuple[int, dict]] = [(n, {"type": "agent_message", "text": t, "_line": n})
+                                       for n, t in texts]
     for item_id in list(dict.fromkeys([*started, *completed])):
         first = started.get(item_id) or completed[item_id]
         done = completed.get(item_id)
@@ -178,7 +182,7 @@ def parse(stdout: str) -> common.ParsedPhase:
         else:
             executed = True
         ordered.append((first[0], {"type": "tool_call", "tool": tool, "command": command,
-                                   "text": detail, "executed": executed, "call_id": item_id}))
+                                   "text": detail, "executed": executed, "call_id": item_id, "_line": first[0]}))
         if executed:
             exit_code = item.get("exit_code")
             if not isinstance(exit_code, int):
@@ -190,7 +194,7 @@ def parse(stdout: str) -> common.ParsedPhase:
             ordered.append((done[0], {"type": "tool_result", "call_id": item_id, "command": command,
                                       "exit_code": exit_code,
                                       "stdout": text if exit_code == 0 else None,
-                                      "stderr": None if exit_code == 0 else text}))
+                                      "stderr": None if exit_code == 0 else text, "_line": done[0]}))
     ordered.sort(key=lambda pair: pair[0])
     out.events = [event for _, event in ordered]
     if texts:
@@ -199,12 +203,35 @@ def parse(stdout: str) -> common.ParsedPhase:
 
 
 def parse_stderr(stderr: str, parsed: common.ParsedPhase) -> None:
-    """Commands Codex refused to run appear only on stderr."""
+    """Commands Codex refused to run appear only on stderr.
+
+    Each is placed by its log timestamp among the stdout events, which carry
+    the time their line arrived. If any time is missing the order is unknown,
+    so the event goes last and the trace is marked partial."""
     for n, match in enumerate(_REJECTED.finditer(stderr), 1):
-        parsed.events.append({"type": "tool_call", "tool": "shell",
-                              "command": unwrap_shell(match.group("cmd")),
-                              "text": common.clip(f"rejected by Codex: {match.group('why').strip()}", 500),
-                              "executed": False, "call_id": f"rejected-{n}"})
+        line = stderr[stderr.rfind("\n", 0, match.start()) + 1:match.start()]
+        stamp = _LOG_TIME.match(line)
+        event = {"type": "tool_call", "tool": "shell",
+                 "command": unwrap_shell(match.group("cmd")),
+                 "text": common.clip(f"rejected by Codex: {match.group('why').strip()}", 500),
+                 "executed": False, "call_id": f"rejected-{n}",
+                 "timestamp": stamp.group(1).replace("Z", "+00:00") if stamp else None}
+        when = _parse_time(event["timestamp"])
+        times = [_parse_time(e.get("timestamp")) for e in parsed.events]
+        if when is None or any(t is None for t in times):
+            parsed.events.append(event)
+            parsed.issues.append("rejected command from stderr: position in the trace is unknown")
+            continue
+        index = next((i for i, t in enumerate(times) if t > when), len(times))
+        parsed.events.insert(index, event)
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+    return parsed if parsed and parsed.tzinfo else None
 
 
 def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], ApprovalDecision],

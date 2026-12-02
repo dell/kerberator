@@ -180,6 +180,20 @@ class CopilotLiveFormat(AdapterTestCase):
         self.assertIn("refused", results[0].stderr)
         self.assertEqual(run.final_response, "KC=/dev/null; kubectl failed; touch denied.")
 
+    def test_completion_without_success_is_not_counted_as_executed(self):
+        for extra, expected in (({}, None), ({"success": None}, None),
+                                ({"error": {"code": "denied"}}, False),
+                                ({"result": {"content": DENIED_MSG}}, False),
+                                ({"shellExecution": {"exitCode": 0}}, True)):
+            with self.subTest(extra=extra):
+                done_record = {"type": "tool.execution_complete", "data": {"toolCallId": "a", **extra}}
+                runner = FakeRunner(ok(jsonl(live_session(), live_start("a", "kubectl get x"), done_record,
+                                             say("Done."), live_result())))
+                run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+                self.assertIs(next(e for e in run.events if e.type == "tool_call").executed, expected)
+                if expected is None:
+                    self.assertFalse(run.complete)
+
     def test_live_result_exit_code_is_error(self):
         runner = FakeRunner(common.CliResult(1, jsonl(live_session(), live_result(exit_code=1)), ""))
         run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
