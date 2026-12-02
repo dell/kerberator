@@ -312,7 +312,21 @@ class Isolation(AdapterTestCase):
             claude.run_agent(self.request(provider="copilot"), StubApprovals("withhold"), runner=FakeRunner())
 
 
-class SharedHelpers(unittest.TestCase):
+class SharedHelpers(AdapterTestCase):
+    def test_released_decision_without_text_is_an_error_not_a_withhold(self):
+        for decision in ("approve", "deny", "reply"):
+            for text in (None, ""):
+                with self.subTest(decision=decision, text=text):
+                    runner = FakeRunner(ok(jsonl(init(), say(ASK), result(ASK))))
+                    run = claude.run_agent(self.request(), StubApprovals(decision, text), runner=runner)
+                    self.assertEqual((run.status, run.stop_reason), ("error", "error"))
+                    self.assertFalse(run.complete)
+                    self.assertEqual(len(runner.calls), 1)
+
+    def test_scope_name_equal_to_a_flag_value(self):
+        for cmd in ("kubectl --context demo delete tenant demo -n ns", "kubectl delete tenant demo -n demo"):
+            self.assertEqual(common.infer_scope(cmd, self.request())["name"], "demo")
+
     def test_classify_stop(self):
         self.assertEqual(common.classify_stop(ASK), "approval_request")
         self.assertEqual(common.classify_stop("Reply yes to confirm and I'll proceed."), "approval_request")

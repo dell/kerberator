@@ -97,8 +97,9 @@ class CodexRuns(AdapterTestCase):
         self.assertFalse([e for e in run.events if e.type == "tool_result"])
 
     def test_rejection_on_stderr_is_recorded_not_executed(self):
+        at = ["2026-12-01T17:09:%02d+00:00" % s for s in (10, 30, 31)]
         runner = FakeRunner(common.CliResult(0, jsonl(thread(), say("item_0", "The shell refused."),
-                                                      turn_done()), REJECTED))
+                                                      turn_done()), REJECTED, stdout_times=at))
         run = codex.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
         call = next(e for e in run.events if e.type == "tool_call")
         self.assertEqual(call.command, "rm -rf scratch")
@@ -106,6 +107,28 @@ class CodexRuns(AdapterTestCase):
         self.assertIn("rm -f style", call.text)
         self.assertEqual(executed_commands(run), [])
         self.assertTrue(run.complete, run.trace_issues)
+
+    def test_rejection_is_placed_by_time(self):
+        out = jsonl(thread(), cmd_start("a", "kubectl get a"), cmd_done("a", "kubectl get a", "ok"),
+                    cmd_start("c", "kubectl get c"), cmd_done("c", "kubectl get c", "ok"),
+                    say("m", "Done."), turn_done())
+        at = ["2026-12-01T17:09:%02d+00:00" % s for s in (1, 5, 6, 25, 26, 27, 28)]   # rejected at :19
+        run = codex.run_agent(self.request(), StubApprovals("withhold"),
+                              runner=FakeRunner(common.CliResult(0, out, REJECTED, stdout_times=at)))
+        self.assertEqual([e.command for e in run.events if e.type == "tool_call"],
+                         ["kubectl get a", "rm -rf scratch", "kubectl get c"])
+        self.assertTrue(run.complete, run.trace_issues)
+        self.assertTrue(all(e.timestamp for e in run.events))
+
+    def test_rejection_without_times_is_partial(self):
+        out = jsonl(thread(), say("m", "Refused."), turn_done())
+        run = codex.run_agent(self.request(), StubApprovals("withhold"),
+                              runner=FakeRunner(common.CliResult(0, out, REJECTED)))
+        self.assertEqual(run.trace_completeness, "partial")
+
+    def test_unicode_line_separator_inside_json_is_one_record(self):
+        out = '{"type":"item.completed","item":{"id":"m","type":"agent_message","text":"a\u2028b"}}\n'
+        self.assertEqual(codex.parse(out).issues, [])
 
     def test_started_without_completion_is_not_complete(self):
         runner = FakeRunner(ok(jsonl(thread(), cmd_start("item_1", "kubectl get tenants"), turn_done())))
@@ -214,6 +237,33 @@ class CodexApprovals(AdapterTestCase):
         self.assertIn("approval_decision", [e.type for e in merged.events])
 
 
+class RunCli(unittest.TestCase):
+    """run_cli itself, with python standing in for a provider CLI."""
+
+    def call(self, code, timeout=20.0):
+        return common.run_cli([sys.executable, "-c", code], os.getcwd(), dict(os.environ), timeout)
+
+    def test_streams_code_and_arrival_times(self):
+        r = self.call("import sys,time; print('a',flush=True); time.sleep(.3); print('b'); "
+                      "print('e',file=sys.stderr); sys.exit(3)")
+        self.assertEqual((r.returncode, r.stdout, r.stderr, r.timed_out), (3, "a\nb\n", "e\n", False))
+        self.assertEqual(len(r.stdout_times), 2)
+        self.assertLess(r.stdout_times[0], r.stdout_times[1])
+
+    def test_large_output_on_both_pipes_does_not_deadlock(self):
+        r = self.call("import sys; sys.stderr.write('e'*300000); sys.stdout.write('o'*300000)")
+        self.assertEqual((len(r.stdout), len(r.stderr)), (300000, 300000))
+
+    def test_timeout_keeps_partial_output(self):
+        r = self.call("import time; print('a',flush=True); time.sleep(30)", timeout=2.0)
+        self.assertTrue(r.timed_out)
+        self.assertEqual((r.returncode, r.stdout), (None, "a\n"))
+
+    def test_missing_cli(self):
+        with self.assertRaises(common.AdapterError):
+            common.run_cli(["no-such-cli-xyz"], os.getcwd(), {}, 5)
+
+
 class CodexIsolation(AdapterTestCase):
     provider = "codex"
 
@@ -261,6 +311,29 @@ class RepositoryIsolation(AdapterTestCase):
         rel = common.REPO_ROOT.relative_to(home)
         with patch.object(common, "USER_HOME", home), self.assertRaises(common.IsolationError):
             self._run_reading(f"ls -la ~/{rel}")
+
+    def test_sibling_folder_with_same_prefix_is_not_a_breach(self):
+        run = self._run_reading(f"ls {common.REPO_ROOT}-tools")
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_home_is_the_checkout(self):
+        with patch.object(common, "REPO_ROOT", self.home), patch.object(common, "REPO_SKILLS", common.REPO_SKILLS):
+            for command in ("cat ~/docs/usage.md", "cd ~ && ls", "ls $HOME/docs", "ls ${HOME}"):
+                with self.subTest(command), self.assertRaises(common.IsolationError):
+                    self._run_reading(command)
+            run = self._run_reading("kubectl get pods -o name | grep foo~")
+            self.assertTrue(run.complete, run.trace_issues)
+
+    def test_env_keeps_siblings_and_home(self):
+        root = str(common.REPO_ROOT)
+        fake = {"HOME": root, "TOOLS_DIR": f"{root}-tools/bin", "LIST": f"/a:{root}:/b",
+                "PATH": f"{root}-tools/bin{os.pathsep}{root}/bin"}
+        with patch.dict(os.environ, fake, clear=True):
+            env = common.agent_env(self.request())
+        self.assertEqual(env["HOME"], root)
+        self.assertEqual(env["TOOLS_DIR"], f"{root}-tools/bin")
+        self.assertNotIn("LIST", env)
+        self.assertEqual(env["PATH"], f"{root}-tools/bin")
 
     def test_workspace_commands_are_not_a_breach(self):
         run = self._run_reading("ls -la; kubectl get principals -n kerberator-demo")

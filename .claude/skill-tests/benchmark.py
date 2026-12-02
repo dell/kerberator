@@ -313,9 +313,9 @@ def run_stage(plan: dict, environment: dict, *, execute: bool, allow_drift: bool
                    "report": printed.get("report"), "status": printed.get("status"),
                    "runner_error": None if printed else (stderr.strip()[-300:] or "no output"),
                    **_report_fields(printed.get("report"))}
-            with open(results, "a", encoding="utf-8") as out:
+            fd = os.open(str(results), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as out:
                 out.write(json.dumps(row, sort_keys=True, default=str) + "\n")
-            os.chmod(results, 0o600)
             log(f"[{n}/{len(runs)}] {run['run_id']}: {row['status'] or 'ERROR'}")
         finally:
             if not keep_workspaces:

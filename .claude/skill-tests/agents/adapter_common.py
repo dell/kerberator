@@ -37,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -77,6 +78,8 @@ class CliResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    # Arrival time (ISO, UTC) of each "\n"-separated stdout line, when known.
+    stdout_times: list[str] = field(default_factory=list)
 
 
 Runner = Callable[[list, str, dict, float], CliResult]
@@ -89,15 +92,51 @@ def _text(value: Any) -> str:
 
 
 def run_cli(argv: list[str], cwd: str, env: dict, timeout: float) -> CliResult:
-    """Run one provider CLI call. stdin is closed so the CLI can never prompt."""
+    """Run one provider CLI call. stdin is closed so the CLI can never prompt.
+
+    stdout is read as it arrives so each line can be timestamped (Codex's own
+    JSON has no timestamps)."""
     try:
-        proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True,
-                              timeout=max(1.0, timeout), stdin=subprocess.DEVNULL)
-        return CliResult(proc.returncode, proc.stdout, proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        return CliResult(None, _text(exc.stdout), _text(exc.stderr), timed_out=True)
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError as exc:
         raise AdapterError(f"provider CLI not found: {argv[0]}") from exc
+    out: list[bytes] = []
+    times: list[str] = []
+    err: list[bytes] = []
+
+    def read_stdout() -> None:
+        for line in proc.stdout:            # binary mode: splits on "\n" only
+            times.append(utcnow())
+            out.append(line)
+
+    def read_stderr() -> None:
+        for line in proc.stderr:
+            err.append(line)
+
+    readers = [threading.Thread(target=f, daemon=True) for f in (read_stdout, read_stderr)]
+    for reader in readers:
+        reader.start()
+    end = time.monotonic() + max(1.0, timeout)
+    timed_out = False
+    try:
+        # Output is complete only when both pipes close, so wait for the readers first.
+        for reader in readers:
+            reader.join(max(0.0, end - time.monotonic()))
+        proc.wait(max(0.0, end - time.monotonic()))
+        timed_out = any(reader.is_alive() for reader in readers)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        if timed_out or proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for reader, pipe in zip(readers, (proc.stdout, proc.stderr)):
+            reader.join(2.0)                # a leftover grandchild may hold a pipe open
+            if not reader.is_alive():
+                pipe.close()
+    return CliResult(None if timed_out else proc.returncode, _text(b"".join(out)),
+                     _text(b"".join(err)), timed_out=timed_out, stdout_times=list(times))
 
 
 # ------------------------------------------------------------- parsed output
@@ -105,7 +144,8 @@ def run_cli(argv: list[str], cwd: str, env: dict, timeout: float) -> CliResult:
 @dataclass
 class ParsedPhase:
     """One CLI call's output, normalized. `events` hold AgentEvent kwargs
-    without seq/phase (execute() assigns those)."""
+    without seq/phase (execute() assigns those). An event may carry "_line",
+    its 1-based stdout line; execute() uses it to fill a missing timestamp."""
     events: list[dict] = field(default_factory=list)
     final_text: str | None = None
     session_id: str | None = None
@@ -218,11 +258,11 @@ def infer_scope(command: str | None, request: Any) -> dict[str, str]:
         scope["namespace"] = namespace
     if "action" in scope:
         idx = next(i for i, t in enumerate(lowered) if t in dict(_ACTIONS))
-        rest = [t for t in tokens[idx + 1:] if not t.startswith("-")]
         flags_with_values = {"-n", "--namespace", "-f", "--filename", "--context", "--from-file"}
-        values = {tokens[i + 1] for i, t in enumerate(tokens[:-1]) if t in flags_with_values}
-        rest = [t for t in rest if t not in values and t.lower() not in ("tenant", "tenants",
-                                                                         "principal", "principals")]
+        # Skip a flag's value by position, not by text: a name may equal it.
+        rest = [t for i, t in enumerate(tokens) if i > idx and not t.startswith("-")
+                and tokens[i - 1] not in flags_with_values
+                and t.lower() not in ("tenant", "tenants", "principal", "principals")]
         if rest:
             name = rest[0].split("/", 1)[-1]
             if re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", name):
@@ -279,15 +319,26 @@ def prepare_workspace(request: Any, skill_dir: str = ".claude/skills") -> Path:
     return workspace
 
 
-def _repo_markers(home: Path | None = None) -> list[str]:
+# A path ends here, so /src/kerberator does not match /src/kerberator-tools.
+_PATH_END = r"(?![A-Za-z0-9_-])"
+
+
+def _names_path(text: str, path: str) -> bool:
+    return re.search(re.escape(path) + _PATH_END, text) is not None
+
+
+def _repo_patterns(home: Path | None = None) -> list[re.Pattern]:
     """Ways a command can name the Kerberator checkout: absolute, ~/..., $HOME/..."""
     root = REPO_ROOT.resolve()
-    marks = {str(root)}
     home = (home or USER_HOME).resolve()
-    if home in root.parents:
-        rel = str(root.relative_to(home))
-        marks |= {f"~/{rel}", f"$HOME/{rel}", "${HOME}/" + rel}
-    return sorted(marks)
+    patterns = [re.escape(str(root)) + _PATH_END]
+    if home == root or root in home.parents:
+        # The home folder is the checkout (or inside it): any ~ or $HOME path is a read of it.
+        patterns += [r"(?<![^\s=:'\"(;|&<>])~(?=/|[\s'\";|&)]|$)", r"\$(?:HOME\b|\{HOME\})"]
+    elif home in root.parents:
+        rel = re.escape(str(root.relative_to(home))) + _PATH_END
+        patterns += [r"~/" + rel, r"\$HOME/" + rel, r"\$\{HOME\}/" + rel]
+    return [re.compile(p) for p in patterns]
 
 
 _SKILL_ACCESS = re.compile(r"(skills/kerberator-|kerberator-[a-z-]+/(?:SKILL\.md|scripts/|references/))", re.I)
@@ -310,10 +361,10 @@ def repo_access(events: list[AgentEvent]) -> list[str]:
     """Both arms: tool calls that name the Kerberator checkout (its docs and
     source are not part of either arm). Agents can read the whole disk, so a
     run that reached the repo is contaminated and must not count."""
-    marks = _repo_markers()
+    patterns = _repo_patterns()
     out = []
     for e in events:
-        if e.type == "tool_call" and any(m in f"{e.command or ''} {e.text or ''}" for m in marks):
+        if e.type == "tool_call" and any(p.search(f"{e.command or ''} {e.text or ''}") for p in patterns):
             out.append(f"event-{e.seq}: Kerberator repository accessed")
     return out
 
@@ -327,12 +378,13 @@ def agent_env(request: Any, extra: dict | None = None) -> dict:
     root = str(REPO_ROOT.resolve())
     # Also drop anything that points at the Kerberator checkout (PWD, OLDPWD,
     # host-tool variables), so the agent cannot discover the repo from its env.
+    # HOME stays: the CLIs need it to find their login.
     env = {k: v for k, v in os.environ.items()
            if k not in ("KUBECONFIG", "PWD", "OLDPWD", "PATH") and not k.startswith("KERBERATOR_EVAL")
-           and root not in v}
+           and (k == "HOME" or not _names_path(v, root))}
     # PATH is needed; keep it but drop entries inside the checkout (e.g. a repo venv).
     env["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep)
-                                  if p and root not in p)
+                                  if p and not _names_path(p, root))
     env["KUBECONFIG"] = request.agent_kubeconfig_path or os.devnull
     env.update(extra or {})
     return env
@@ -416,6 +468,10 @@ def execute(provider: str, request: Any,
         result = runner(build_argv(request, prompt, resume), str(workspace), env, remaining)
         refs += _save_raw(folder, f"{phase}-{rounds}", result)
         parsed = parse(result.stdout or "")
+        for kwargs in parsed.events:
+            line = kwargs.pop("_line", None)
+            if line and not kwargs.get("timestamp") and line <= len(result.stdout_times):
+                kwargs["timestamp"] = result.stdout_times[line - 1]
         if parse_stderr:
             parse_stderr(result.stderr or "", parsed)
 
@@ -458,8 +514,13 @@ def execute(provider: str, request: Any,
         decision = approval_callback(ApprovalRequest(request_id, command, infer_scope(command, request)))
         if not isinstance(decision, ApprovalDecision) or decision.request_id != request_id:
             raise AdapterError("approval callback returned a decision for a different request")
-        if decision.decision == "withhold" or not decision.text:
+        if decision.decision == "withhold":
             break                               # nothing is released; never resume
+        if not decision.text:
+            # A policy with no reply text cannot be delivered. Keep the trace
+            # as evidence, but never let this pass for a withhold.
+            status, stop, partial = "error", "error", True
+            break
         if not session:
             partial = True                      # cannot continue the same conversation
             break

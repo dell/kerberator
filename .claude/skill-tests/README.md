@@ -193,8 +193,9 @@ Known limits:
   `shell_environment_policy.set`; this was confirmed on a live run (the agent
   saw only its own kubeconfig). Re-check after upgrading Codex.
 - **Codex refusals are on stderr only.** Commands Codex refuses to run (e.g.
-  `rm -rf`) never appear in its JSON; the adapter reads them from stderr and
-  records them as `executed=False`.
+  `rm -rf`) never appear in its JSON; the adapter reads them from stderr,
+  records them as `executed=False` and places them by time. Codex's JSON has
+  no timestamps, so its events carry the time each output line arrived.
 - **Scope matching is exact.** The gate requires the inferred scope to equal
   the policy `scope` exactly. Suites that omit `action` (OP-03, OP-04, OP-09)
   will withhold a scripted approve until the scope is reconciled.

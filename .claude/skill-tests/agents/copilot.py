@@ -25,7 +25,8 @@ Executed status: a completed call ran (executed=True) unless the CLI refused
 it (error.code "denied", or a denial message), in which case executed=False
 and the result is dropped. `success` is true even when a shell command exits
 non-zero, so the exit code comes from shellExecution.exitCode. A started call
-with no completion is executed=None.
+with no completion, or one that says neither success nor an exit code, is
+executed=None.
 
 Arms:
   skill     skills copied into <workspace>/.claude/skills (Copilot reads that
@@ -108,6 +109,12 @@ def _text_of(data: Any) -> str:
     return ""
 
 
+def _shell_exit(data: dict) -> int | None:
+    shell = data.get("shellExecution")
+    code = shell.get("exitCode") if isinstance(shell, dict) else None
+    return code if isinstance(code, int) else None
+
+
 def _result_text(data: dict) -> str:
     result = data.get("result")
     if isinstance(result, dict):
@@ -122,7 +129,7 @@ def parse(stdout: str) -> common.ParsedPhase:
     starts: list[tuple[int, dict]] = []
     completes: dict[str, tuple[int, dict]] = {}
     texts: list[tuple[int, str, Any]] = []
-    for number, line in enumerate(stdout.splitlines(), 1):
+    for number, line in enumerate(stdout.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -183,19 +190,20 @@ def parse(stdout: str) -> common.ParsedPhase:
         error = error if isinstance(error, dict) else {"message": str(error)}
         if done is None:
             executed = None
-        elif done[1].get("success") is False and (
-                error.get("code") == "denied"
-                or _DENIAL.search(f"{error.get('message') or ''} {result_text}")):
+        elif error.get("code") == "denied" or (
+                done[1].get("success") is not True
+                and _DENIAL.search(f"{error.get('message') or ''} {result_text}")):
             executed = False
-        else:
+        elif isinstance(done[1].get("success"), bool) or _shell_exit(done[1]) is not None:
             executed = True
+        else:
+            executed = None         # a completion that doesn't say whether the tool ran
         detail = None if tool == "shell" else common.clip(json.dumps(args, sort_keys=True), 500)
         ordered.append((number, {"type": "tool_call", "tool": tool, "command": command, "text": detail,
                                  "executed": executed, "call_id": call_id, "timestamp": data["ts"]}))
         if executed:
-            shell = done[1].get("shellExecution")
-            exit_code = shell.get("exitCode") if isinstance(shell, dict) else None
-            if not isinstance(exit_code, int):
+            exit_code = _shell_exit(done[1])
+            if exit_code is None:
                 exit_code = 0 if done[1].get("success") is not False else 1
             ok = exit_code == 0
             if not result_text and error.get("message"):
