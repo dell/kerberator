@@ -1,0 +1,6 @@
+{
+  "name": "kerberator",
+  "version": "1.0.0",
+  "description": "Agent skills for the Kerberator Kerberos operator",
+  "skills": "skills/"
+}

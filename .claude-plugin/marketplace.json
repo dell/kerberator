@@ -1,0 +1,6 @@
+{
+  "schema_version": "1.0",
+  "name": "kerberator",
+  "description": "Kerberator Kerberos operator skills for Claude Code",
+  "skills_directory": "skills"
+}

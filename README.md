@@ -160,6 +160,22 @@ go install github.com/dell/kerberator/cli/kubectl-krb/cmd/kubectl-krb@latest
 Release binaries are on the [releases page](https://github.com/dell/kerberator/releases).
 Full reference in [`cli/kubectl-krb/README.md`](cli/kubectl-krb/README.md).
 
+## Agent skills
+
+Kerberator ships agent skills that let AI coding assistants (Claude Code, GitHub
+Copilot, Codex, Cursor, Gemini CLI, Windsurf, Devin, and others) perform
+Kerberator operations — inspecting resources, diagnosing failures, rotating
+keytabs, draining nodes, and more.
+
+**Install skills for your agent** (requires Node):
+
+```bash
+npx skills add dell/kerberator -g
+```
+
+Contributors who clone the repo get the skills automatically via project-level
+symlinks.
+
 ## Documentation
 
 - [Architecture](docs/architecture.md): reconcilers, daemon, event flow, what Kerberator does not do
