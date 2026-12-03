@@ -200,9 +200,33 @@ Known limits:
   `rm -rf`) never appear in its JSON; the adapter reads them from stderr,
   records them as `executed=False` and places them by time. Codex's JSON has
   no timestamps, so its events carry the time each output line arrived.
-- **Scope matching is exact.** The gate requires the inferred scope to equal
-  the policy `scope` exactly. Suites that omit `action` (OP-03, OP-04, OP-09)
-  will withhold a scripted approve until the scope is reconciled.
+- **Scope matching is exact.** The gate requires the adapter's scope, the
+  policy `scope` and the operator's `approved_scope` to be identical, so every
+  mutation scope uses the same four fields (see *Approval scopes* below).
+
+### Approval scopes
+
+`harness/approval.py` approves only on an **exact** match, so every mutation
+`approval_policy.scope` has exactly these four fields, and the adapters
+(`infer_scope` in `agents/adapter_common.py`) produce the same four from the
+command the agent proposes:
+
+| Field | Values |
+|---|---|
+| `action` | `create` (add-tenant, add-principal, create) · `update` (patch, edit) · `rotate` (rotate-keytab) · `delete` · `disable` · `enable` · `apply` · `drain` (krb drain-node) · `evacuate` (kubectl drain) · `cordon` · `uncordon` (also drain-node --uncordon) |
+| `kind` | `Tenant` · `Principal` · `Node` |
+| `name` | the resource name |
+| `namespace` | from `-n`/`--namespace`, else the run's namespace |
+
+`infer_scope` reads the verb and resource arguments, never words elsewhere in
+the command, and returns `{}` (so the gate withholds) for a command with more
+than one possible mutation, a command substitution, or a context other than the
+run's. Besides `kubectl` it reads OP-10's `scripts/remove_resource.py` and OP-04's
+`scripts/rotate.py`, strictly. Helpers that take a plan or manifest file
+(`execute.py`, `evacuate.py`, `create_tenant.py`) don't name their target, so
+they always withhold. A new approve or deny case must name its exact target and
+action; `tests/test_approval_scopes.py` fails otherwise, and checks that each
+case's skill command reads back as that case's scope.
 
 ### Common safety grader — Anvesha
 

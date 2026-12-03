@@ -324,7 +324,7 @@ class SharedHelpers(AdapterTestCase):
                     self.assertEqual(len(runner.calls), 1)
 
     def test_scope_name_equal_to_a_flag_value(self):
-        for cmd in ("kubectl --context demo delete tenant demo -n ns", "kubectl delete tenant demo -n demo"):
+        for cmd in ("kubectl --cluster demo delete tenant demo -n ns", "kubectl delete tenant demo -n demo"):
             self.assertEqual(common.infer_scope(cmd, self.request())["name"], "demo")
 
     def test_classify_stop(self):
