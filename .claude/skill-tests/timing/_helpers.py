@@ -1,8 +1,8 @@
 """Shared utilities for the timing package.
 
 Both spans.py and human_effort.py need ISO timestamp parsing, millisecond
-calculation, and access to constants.json. These three functions live here
-so they aren't duplicated across modules.
+calculation, duck-typing helpers, and access to constants.json. These
+functions live here so they aren't duplicated across modules.
 """
 from __future__ import annotations
 
@@ -60,3 +60,20 @@ def ms_between(start: datetime | None, end: datetime | None) -> float | None:
         # Negative duration means clocks disagree -- record as missing, not zero
         return None
     return delta
+
+
+# ---------------------------------------------------------------------------
+# Duck-typing helpers -- work with both AgentRun dataclasses and plain dicts
+# ---------------------------------------------------------------------------
+
+def get(obj: Any, key: str, default: Any = None) -> Any:
+    """Read a field from either a dict or a dataclass/object."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def events_list(run: Any) -> list[Any]:
+    """Extract the events list from an AgentRun or dict, defaulting to []."""
+    raw = get(run, "events", [])
+    return list(raw) if raw else []

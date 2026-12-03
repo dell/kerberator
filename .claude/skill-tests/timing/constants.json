@@ -15,8 +15,8 @@
   "human_effort_metric_names": {
     "approval_request_count": "Number of approval requests the agent made",
     "human_decision_count": "Number of human decisions (approve, deny, or reply; not withhold)",
-    "manual_intervention_count": "Number of trusted user_message events (corrections, clarifications)",
-    "manual_corrective_action_count": "Number of user_message events in resumed phase (corrections after problems)",
+    "clarification_count": "Number of reply decisions (human answered a question)",
+    "correction_count": "Number of deny decisions (human rejected and corrected)",
     "observed_approval_wait_ms": "Measured time between approval_request and approval_decision events",
     "estimated_total_human_effort_ms": "Modeled total active human time using calibration constants"
   },
@@ -34,8 +34,8 @@
     "correction_ms_note": "Median time to notice a problem, type a correction, and resend (~45s)",
     "review_ms": 10000,
     "review_ms_note": "Median time to read the agent summary and decide to trust it (~10s)",
-    "prompt_words_per_ms": 0.05,
-    "prompt_words_per_ms_note": "Typing speed ~50 words per minute = ~0.833 words/s = ~0.05 words/ms; invert for ms/word = 20 ms/word"
+    "prompt_words_per_ms": 0.000833,
+    "prompt_words_per_ms_note": "Typing speed ~50 words per minute = ~0.833 words/s = ~0.000833 words/ms; invert for ms/word = ~1200 ms/word"
   },
   "missing_value_convention": "null (None in Python); never 0 for unknown measurements",
   "overlap_policy": "Tool-call and approval-wait spans are merged before summing to avoid double-counting overlapping intervals"
