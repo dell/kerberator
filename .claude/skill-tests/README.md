@@ -209,14 +209,18 @@ command the agent proposes:
 
 | Field | Values |
 |---|---|
-| `action` | `create` (add-tenant, add-principal, create) · `update` (patch, edit) · `rotate` (rotate-keytab) · `delete` · `disable` · `enable` · `apply` · `drain` · `cordon` · `uncordon` |
+| `action` | `create` (add-tenant, add-principal, create) · `update` (patch, edit) · `rotate` (rotate-keytab) · `delete` · `disable` · `enable` · `apply` · `drain` (krb drain-node) · `evacuate` (kubectl drain) · `cordon` · `uncordon` (also drain-node --uncordon) |
 | `kind` | `Tenant` · `Principal` · `Node` |
 | `name` | the resource name |
 | `namespace` | from `-n`/`--namespace`, else the run's namespace |
 
 `infer_scope` reads the verb and resource arguments, never words elsewhere in
 the command, and returns `{}` (so the gate withholds) for a command with more
-than one mutation. A new approve or deny case must name its exact target and
+than one possible mutation, a command substitution, or a context other than the
+run's. Besides `kubectl` it reads OP-10's `scripts/remove_resource.py` and OP-04's
+`scripts/rotate.py`, strictly. Helpers that take a plan or manifest file
+(`execute.py`, `evacuate.py`, `create_tenant.py`) don't name their target, so
+they always withhold. A new approve or deny case must name its exact target and
 action; `tests/test_approval_scopes.py` fails otherwise, and checks that each
 case's skill command reads back as that case's scope.
 

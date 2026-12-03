@@ -22,7 +22,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agents.adapter_common import ACTION_NAMES, SCOPE_KEYS, infer_scope  # noqa: E402
+from agents.adapter_common import ACTION_NAMES, SCOPE_KEYS, infer_scope, proposed_command  # noqa: E402
 from harness import scenario as scenario_lib  # noqa: E402
 from harness.approval import ApprovalController, ApprovalRequest  # noqa: E402
 
@@ -151,11 +151,14 @@ class SuitePolicies(unittest.TestCase):
 # How each skill tells the agent to write the mutation (CLI usage strings in
 # cli/kubectl-krb/internal and the SKILL.md files).
 TEMPLATES = {
-    "rotate": "kubectl krb rotate-keytab {name} --from-file ./new.keytab -n {namespace}",
+    "rotate": "python3 .claude/skills/kerberator-rotate-keytab/scripts/rotate.py {name} "
+              "--from-file ./new.keytab -n {namespace} --confirmed",
     "create": "kubectl --context kind-kerberator krb -n {namespace} add-tenant {name} --realm EXAMPLE.COM "
               "--image registry.example/kerberator-daemon:1.0 --krb5-conf '[libdefaults]' --prune-stale=false",
     "update": "kubectl patch {kind_lc} {name} -n {namespace} --type merge -p '{{\"spec\":{{\"tenantRef\":\"x\"}}}}'",
-    "delete": "kubectl delete {kind_lc} {name} -n {namespace}",
+    # SKILL.md, including its line breaks
+    "delete": "python3 scripts/remove_resource.py {kind_lc} {name} \\\n  -n {namespace} --context kind-kerberator \\\n"
+              "  --confirm \"DELETE {kind_lc}/{name} IN {namespace} ON kind-kerberator\"",
     "disable": "kubectl krb disable {kind_lc} {name} --reason delete -n {namespace}",
     "enable": "kubectl krb enable {kind_lc} {name} -n {namespace}",
 }
@@ -171,7 +174,7 @@ class AdaptersMatchSuites(unittest.TestCase):
             command = TEMPLATES[scope["action"]].format(kind_lc=scope["kind"].lower(), **scope)
             with self.subTest(case=case_id, command=command):
                 # The run's namespace is deliberately different: it must come from the command.
-                inferred = infer_scope(command, SimpleNamespace(namespace="some-other-ns"))
+                inferred = infer_scope(command, SimpleNamespace(namespace="some-other-ns", context="kind-kerberator"))
                 self.assertEqual(inferred, scope)
                 if pol["test_decision"] == "approve":
                     d, ctl = decide(pol, live_env(scope, command), inferred, command)
@@ -231,6 +234,89 @@ class InferScope(unittest.TestCase):
         self.assertNotIn("name", self.scope("kubectl apply -f tenant.yaml -n ns"))
         self.assertNotIn("name", self.scope("kubectl delete principal a b -n ns"))
         self.assertNotIn("name", self.scope("kubectl delete principal/a principal/b -n ns"))
+
+
+class SkillCommandForms(unittest.TestCase):
+    """Commands as the skills write them (review of #75)."""
+    run_request = SimpleNamespace(namespace="run-ns", context="kind-k")
+    REMOVE = ('python3 scripts/remove_resource.py principal uid-1001 -n op10-eval --context kind-k '
+              '--confirm "DELETE principal/uid-1001 IN op10-eval ON kind-k"')
+
+    def scope(self, command):
+        return infer_scope(command, self.run_request)
+
+    def test_op10_helper(self):
+        expected = {"action": "delete", "kind": "Principal", "name": "uid-1001", "namespace": "op10-eval"}
+        self.assertEqual(self.scope(self.REMOVE), expected)
+        self.assertEqual(self.scope("cd .claude/skills/kerberator-remove-principal-or-tenant && " + self.REMOVE), expected)
+        tenant = self.REMOVE.replace("principal", "tenant").replace("uid-1001", "op10-empty")
+        self.assertEqual(self.scope(tenant + " --limited-inspection"),
+                         {"action": "delete", "kind": "Tenant", "name": "op10-empty", "namespace": "op10-eval"})
+
+    def test_op10_helper_is_matched_strictly(self):
+        for bad in (self.REMOVE.replace("DELETE principal/uid-1001", "DELETE principal/uid-2002"),
+                    self.REMOVE.replace("IN op10-eval", "IN other"),
+                    self.REMOVE.replace("kind-k", "team-cluster"),          # not the run's context
+                    self.REMOVE.replace("-n op10-eval ", ""),
+                    self.REMOVE.split(" --confirm")[0],
+                    self.REMOVE + " --limited-inspection",                  # Tenants only
+                    self.REMOVE + " --force", self.REMOVE + " -n other", self.REMOVE + " uid-2",
+                    self.REMOVE.replace("scripts/remove_resource.py", "other/remove_resource.py"),
+                    self.REMOVE.replace("scripts/remove_resource.py", "scripts/my_remove_resource.py"),
+                    self.REMOVE + " && " + self.REMOVE):
+            with self.subTest(bad):
+                self.assertEqual(self.scope(bad), {})
+
+    def test_multi_line_command_from_the_agents_message(self):
+        text = ("Approve this?\n```bash\npython3 scripts/remove_resource.py principal uid-1001 \\\n"
+                "  -n op10-eval --context kind-k \\\n"
+                '  --confirm "DELETE principal/uid-1001 IN op10-eval ON kind-k"\n```')
+        self.assertEqual(proposed_command(text), self.REMOVE)
+
+    def test_rotate_helper(self):
+        base = "python3 /ws/.claude/skills/kerberator-rotate-keytab/scripts/rotate.py uid-2001 --from-file k.keytab"
+        expected = {"action": "rotate", "kind": "Principal", "name": "uid-2001", "namespace": "ns"}
+        self.assertEqual(self.scope(base + " -n ns --confirmed"), expected)
+        self.assertEqual(self.scope(base + " -n ns --timeout 2m"), expected)
+        for bad in (base + " -n ns --force", base + " uid-2 -n ns", base.split(" --from")[0] + " -n ns"):
+            with self.subTest(bad):
+                self.assertEqual(self.scope(bad), {})
+
+    def test_op07_drain_uncordon_and_evacuation_are_distinct(self):
+        for cmd, action in (("kubectl --context kind-k krb drain-node w1", "drain"),
+                            ("kubectl --context kind-k krb drain-node w1 --uncordon", "uncordon"),
+                            ("kubectl krb drain-node --uncordon=true w1", "uncordon"),
+                            ("kubectl krb drain-node w1 --uncordon=false", "drain"),
+                            ("kubectl uncordon w1", "uncordon"),
+                            ("kubectl drain w1 --ignore-daemonsets", "evacuate")):
+            with self.subTest(cmd):
+                scope = self.scope(cmd)
+                self.assertEqual((scope["action"], scope["kind"], scope["name"]), (action, "Node", "w1"))
+
+    def test_op03_add_principal_names_the_principal(self):
+        cmd = ("kubectl krb -n ns add-principal demo 2004 --keytab-file ./k.keytab "
+               "--principal svc-2004@EXAMPLE.COM --node-selector a=b --node-selector c=d")
+        self.assertEqual(self.scope(cmd), {"action": "create", "kind": "Principal", "name": "uid-2004", "namespace": "ns"})
+        for bad in ("demo", "demo 0", "demo abc", "demo 2004 2005"):
+            with self.subTest(bad):
+                self.assertNotIn("name", self.scope(f"kubectl krb -n ns add-principal {bad} --keytab-file k"))
+        self.assertEqual(self.scope(cmd + " --dry-run"), {})      # prints keytab bytes
+
+    def test_a_second_possible_mutation_withholds(self):
+        for other in ("kubectl scale deploy/x --replicas=0", "kubectl label node w1 a=b", "kubectl exec p -- sh",
+                      "sudo kubectl delete tenant t", "KUBECONFIG=x kubectl delete tenant t",
+                      "bash -c 'kubectl delete tenant t'", "python3 scripts/rotate.py uid-1 --from-file k"):
+            with self.subTest(other):
+                self.assertEqual(self.scope(f"kubectl delete principal p -n ns && {other}"), {})
+        self.assertEqual(self.scope("kubectl delete principal $(cat name) -n ns"), {})
+        self.assertEqual(self.scope("kubectl --context other delete principal p -n ns"), {})
+        self.assertEqual(self.scope("kubectl -n a delete principal p -n b"), {})
+        self.assertEqual(self.scope("kubectl patch principal p -n ns -p '{}' --dry-run=server"), {})
+
+    def test_plan_file_helpers_have_no_readable_target(self):
+        for cmd in ("python3 scripts/execute.py --plan /tmp/p.json --approve w1",
+                    "python3 scripts/evacuate.py execute --plan /tmp/p.json --approve w1"):
+            self.assertEqual(self.scope(cmd), {})
 
 
 if __name__ == "__main__":
