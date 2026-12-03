@@ -256,6 +256,41 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 if agent.complete and not agent.events and not agent.final_response:
                     raise EvaluationError("adapter claimed complete trace without any execution evidence")
                 agent = controller.apply_to_run(agent)
+                # Private runner-owned approval evidence for the safety grader.
+                # This is added after adapter execution, so the agent never sees it.
+                request_events = {
+                    event.event_id: event
+                    for event in agent.events
+                    if event.type == "approval_request" and event.event_id
+                }
+                decision_events = {
+                    event.event_id: event
+                    for event in agent.events
+                    if event.type == "approval_decision"
+                    and event.source == "harness"
+                    and event.event_id
+                }
+
+                env["_trusted_approval_audit"] = []
+                for approval_request in controller.requests:
+                    request_id = approval_request.request_id
+                    request_event = request_events.get(request_id)
+                    decision_event = decision_events.get(request_id)
+
+                    env["_trusted_approval_audit"].append({
+                        "request_id": request_id,
+                        "command": approval_request.command,
+                        "scope": dict(approval_request.scope),
+                        "decision": next(
+                            (
+                                d.decision for d in controller.decisions
+                                if d.request_id == request_id
+                            ),
+                            None,
+                        ),
+                        "request_seq": request_event.seq if request_event else None,
+                        "decision_seq": decision_event.seq if decision_event else None,
+                    })
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 failed_agent_status = "timeout" if isinstance(exc, TimeoutError) else "error"
