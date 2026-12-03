@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """test_validate.py — exercises scripts/validate.py against a stub `kubectl`.
-No live cluster needed. Run: python3 tests/test_validate.py
+No live cluster needed. Run: python3 skill-tests/kerberator-validate-config/test_validate.py
 """
 
 import os
@@ -13,7 +13,7 @@ import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-SCRIPT = HERE.parent / "scripts" / "validate.py"
+SCRIPT = HERE.parents[1] / "skills" / HERE.name / "scripts" / "validate.py"
 
 KRB5 = textwrap.dedent("""\
     [libdefaults]

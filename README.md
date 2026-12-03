@@ -167,10 +167,28 @@ Copilot, Codex, Cursor, Gemini CLI, Windsurf, Devin, and others) perform
 Kerberator operations — inspecting resources, diagnosing failures, rotating
 keytabs, draining nodes, and more.
 
-**Install skills for your agent** (requires Node):
+**Install all skills for every supported agent:**
 
 ```bash
-npx skills add dell/kerberator -g
+npx skills add dell/kerberator --all
+```
+
+Skills on the `skills` branch before they reach `main`:
+
+```bash
+npx skills add dell/kerberator#skills --all
+```
+
+Install for a specific agent only:
+
+```bash
+npx skills add dell/kerberator -a claude-code -s '*' -y   # Claude Code
+npx skills add dell/kerberator -a copilot -s '*' -y       # GitHub Copilot
+npx skills add dell/kerberator -a codex -s '*' -y         # Codex
+npx skills add dell/kerberator -a cursor -s '*' -y        # Cursor
+npx skills add dell/kerberator -a gemini -s '*' -y        # Gemini CLI
+npx skills add dell/kerberator -a windsurf -s '*' -y      # Windsurf
+npx skills add dell/kerberator -a devin -s '*' -y         # Devin
 ```
 
 Contributors who clone the repo get the skills automatically via project-level

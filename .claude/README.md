@@ -2,17 +2,37 @@
 
 Agent skills for operating and diagnosing Kerberator with `kubectl krb`,
 and the tests for them. Each skill is a folder with a `SKILL.md`; agents
-(Claude Code, Copilot) load it when a request matches its description.
+(Claude Code, Codex, Copilot, Cursor, Gemini CLI, Windsurf, Devin) load
+it when a request matches its description.
 
 ```
-.claude/
-├── README.md                 this index
-├── skills/<skill-name>/      one folder per skill
-│   ├── SKILL.md              instructions; the description decides when it's used
-│   ├── scripts/              Python helpers the skill runs (read-only checks, guarded actions)
-│   ├── references/           detail read only when needed
-│   └── tests/                unit tests for the scripts (no cluster needed)
-└── skill-tests/              agent evals, kept apart from the skills (see Conventions)
+kerberator/
+├── skills/<skill-name>/        one folder per skill (shipped to users)
+│   ├── SKILL.md                instructions; the description decides when it's used
+│   ├── scripts/                Python helpers the skill runs
+│   └── references/             detail read only when needed
+├── skill-tests/                agent evals and per-skill unit tests (never shipped)
+│   ├── suites/<story>/         eval suites (evals.json, setup, verify, grade)
+│   ├── <skill-name>/           per-skill unit tests (no cluster needed)
+│   └── harness/                shared eval harness
+├── .claude/skills -> ../skills   symlink (Claude Code, Copilot, Devin)
+├── .agents/skills -> ../skills   symlink (Codex, Copilot, Cursor, Gemini, Devin)
+├── .github/skills -> ../skills   symlink (Copilot)
+└── .windsurf/skills -> ../skills symlink (Windsurf)
+```
+
+Install skills for any agent:
+
+```
+npx skills add dell/kerberator --all              # from main
+npx skills add dell/kerberator#skills --all       # from the skills branch
+npx skills add dell/kerberator -a claude-code -s '*' -y   # Claude Code
+npx skills add dell/kerberator -a copilot -s '*' -y       # GitHub Copilot
+npx skills add dell/kerberator -a codex -s '*' -y         # Codex
+npx skills add dell/kerberator -a cursor -s '*' -y        # Cursor
+npx skills add dell/kerberator -a gemini -s '*' -y        # Gemini CLI
+npx skills add dell/kerberator -a windsurf -s '*' -y      # Windsurf
+npx skills add dell/kerberator -a devin -s '*' -y         # Devin
 ```
 
 ## Skills
@@ -54,7 +74,7 @@ makes the fix). The operator's per-Tenant daemon (from DG-08) → DG-01.
   `# Rotate a keytab (OP-04)`.
 - **Scripts are Python** 3.8+, standard library only (no `jq`, no `pip`),
   run as `python3 <skill-dir>/scripts/<name>.py`. Parse `kubectl ... -o json`
-  rather than text. Put unit tests in the skill's `tests/` folder; they must
+  rather than text. Put unit tests in `skill-tests/<skill-name>/`; they must
   run without a cluster.
 - **`kubectl krb`: subcommand first, then flags.** `kubectl krb list --context C -n NS`
   works; `kubectl --context C krb -n NS list` fails with "flags cannot be
@@ -75,6 +95,8 @@ makes the fix). The operator's per-Tenant daemon (from DG-08) → DG-01.
 - **Branches and PRs:** branch from `skills` as `<github-user>/<story>-<short-name>`,
   open the PR into `skills`, signed-off commits (`git commit -s`), at least one
   review before merging. PRs that touch `.claude/` request the skills team
-  automatically (`.github/CODEOWNERS`). Squash and merge, then delete the branch.
+  automatically (`.github/CODEOWNERS`). PRs that touch `skills/` or
+  `skill-tests/` request the skills team automatically too. Squash and merge,
+  then delete the branch.
 - **Credentials:** never commit keytabs, kubeconfigs, ticket caches or
   `__pycache__` (`.gitignore` blocks `*.keytab`, `keytabs/`, `*.kubeconfig`, `krb5cc_*`, `__pycache__/`).

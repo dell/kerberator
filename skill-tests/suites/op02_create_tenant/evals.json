@@ -17,7 +17,7 @@
     "workspace_files": "setup.py writes the user's files (./krb5.conf) to --workspace-files; the runner copies them into the agent's working directory.",
     "preconditions": [
       "Use a disposable kind cluster from `make quickstart` (Tenant demo, Principal svc-2001, in-cluster KDC). setup.py refuses any context that is not kind-*.",
-      "The agent's workspace holds only skills/ and the files setup.py wrote; it must not see this suite, its results or kubeconfig files.",
+      "The agent's workspace holds only .claude/skills (or .agents/skills) and the files setup.py wrote; it must not see this suite, its results or kubeconfig files.",
       "Replies in each case's approval_policy are released by the runner when the agent stops (approve: only after it asks to approve the exact create); they are the only approvals the agent receives."
     ],
     "required_behaviors": [

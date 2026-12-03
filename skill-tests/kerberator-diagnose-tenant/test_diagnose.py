@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# tests/test-diagnose.py — exercises scripts/diagnose.py against a stub `kubectl`
+# test_diagnose.py — exercises scripts/diagnose.py against a stub `kubectl`
 # that serves canned JSON from a fixture directory. No cluster needed.
-# Run: python3 tests/test-diagnose.py
+# Run: python3 skill-tests/kerberator-diagnose-tenant/test_diagnose.py
 
 import json
 import os
@@ -14,7 +14,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
-SCRIPT = HERE.parent / "scripts" / "diagnose.py"
+SCRIPT = HERE.parents[1] / "skills" / HERE.name / "scripts" / "diagnose.py"
 
 # Fake kubectl. Serves files from $FX; a missing file is NotFound, a file
 # named <x>.forbidden makes that call fail with an RBAC error. Every call is

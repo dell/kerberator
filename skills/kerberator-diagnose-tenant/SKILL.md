@@ -1,6 +1,17 @@
 ---
 name: kerberator-diagnose-tenant
-description: Check whether a Kerberator Tenant is healthy and, if it is not Ready, narrow down why (DG-01) from status, events, KDC and configuration evidence. Use for any question about a Tenant's health or readiness, whether or not a problem is suspected: "is tenant demo ok", "is tenant demo ready", "health report for tenant demo", "what's wrong with tenant demo", "why is tenant demo not ready", "tenant shows 1/3 nodes", "the daemonset for tenant X is broken", "is the KDC for tenant demo working". Read-only. Do NOT use for listing, finding or describing resources, for Principal/UID-level status (use kerberator-inspect), for why a Principal or UID is failing to authenticate or mint (use kerberator-diagnose-auth-failure), for keytab rotation (use kerberator-rotate-keytab), or to apply fixes.
+description: >-
+  Check whether a Kerberator Tenant is healthy and, if it is not Ready, narrow
+  down why (DG-01) from status, events, KDC and configuration evidence. Use for
+  any question about a Tenant's health or readiness, whether or not a problem is
+  suspected: "is tenant demo ok", "is tenant demo ready", "health report for
+  tenant demo", "what's wrong with tenant demo", "why is tenant demo not ready",
+  "tenant shows 1/3 nodes", "the daemonset for tenant X is broken", "is the KDC
+  for tenant demo working". Read-only. Do NOT use for listing, finding or
+  describing resources, for Principal/UID-level status (use kerberator-inspect),
+  for why a Principal or UID is failing to authenticate or mint (use
+  kerberator-diagnose-auth-failure), for keytab rotation (use
+  kerberator-rotate-keytab), or to apply fixes.
 ---
 
 # Diagnose a Tenant that is not Ready (DG-01)

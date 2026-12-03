@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# tests/test-inspect.py — exercises scripts/inspect.py against a stub `kubectl`.
-# No cluster or kubectl-krb needed. Run: python3 tests/test-inspect.py
+# test-inspect.py — exercises scripts/inspect.py against a stub `kubectl`.
+# No cluster or kubectl-krb needed. Run: python3 skill-tests/kerberator-inspect/test-inspect.py
 
 import os
 import pathlib
@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-SCRIPT = HERE.parent / "scripts" / "inspect.py"
+SCRIPT = HERE.parents[1] / "skills" / HERE.name / "scripts" / "inspect.py"
 
 # Fake `kubectl`: returns canned output chosen by its arguments. The fake
 # cluster has Tenant `demo` and Principal `uid-2001` (UID 2001) in `demo-ns`.

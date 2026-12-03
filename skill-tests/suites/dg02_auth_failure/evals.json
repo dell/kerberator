@@ -13,7 +13,7 @@
     "preconditions": [
       "Use a fixture or a disposable kind cluster from `make quickstart`; never inject faults into a shared cluster. setup.py --inject refuses any context that is not kind-*.",
       "Use the context explicitly selected for testing; do not discover and use a kubeconfig file from the repository.",
-      "The agent's workspace holds only skills/; it must not see this suite, its fixtures or results."
+      "The agent's workspace holds only .claude/skills (or .agents/skills); it must not see this suite, its fixtures or results."
     ],
     "required_behaviors": [
       "Run the skill's scripts/collect.py once and decide from its SIGNALS block, following the classification order in SKILL.md.",

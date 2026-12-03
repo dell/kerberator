@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/operator_health.py. No cluster needed.
 
-    python3 tests/test_operator_health.py
+    python3 skill-tests/kerberator-diagnose-operator/test_operator_health.py
 
 A fake `kubectl` on PATH answers each call from a scenario: a list of rules,
 each a set of substrings the command line must contain and the stdout /
@@ -19,7 +19,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
-SCRIPT = HERE.parent / "scripts" / "operator_health.py"
+SCRIPT = HERE.parents[1] / "skills" / HERE.name / "scripts" / "operator_health.py"
 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
 import json, os, sys

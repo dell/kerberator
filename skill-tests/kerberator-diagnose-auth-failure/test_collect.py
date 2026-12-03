@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/collect.py. No cluster needed.
 
-    python3 tests/test_collect.py
+    python3 skill-tests/kerberator-diagnose-auth-failure/test_collect.py
 
 A fake `kubectl` on PATH answers each call from a scenario: a list of
 rules, each a set of substrings the command line must contain and the
@@ -17,7 +17,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
-COLLECT = HERE.parent / "scripts" / "collect.py"
+COLLECT = HERE.parents[1] / "skills" / HERE.name / "scripts" / "collect.py"
 sys.path.insert(0, str(COLLECT.parent))
 from collect import classify  # noqa: E402
 

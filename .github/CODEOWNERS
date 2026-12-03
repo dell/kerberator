@@ -2,5 +2,7 @@
 * @mikemarrotte-dell
 
 # Agent skills and their tests: reviewed by the skills team.
-# The last matching pattern wins, so .claude/ PRs go to the team, not the line above.
+# The last matching pattern wins, so these PRs go to the team, not the line above.
 /.claude/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
+/skills/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
+/skill-tests/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
