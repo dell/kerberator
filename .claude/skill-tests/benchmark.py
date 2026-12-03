@@ -247,6 +247,21 @@ def call_runner(argv: list[str], env: dict, timeout: float) -> tuple[int | None,
         return None, "", "benchmark: runner process timed out"
 
 
+def _observed_model(report: dict) -> str | None:
+    for ref in report.get("artifact_refs") or []:
+        if Path(str(ref)).name == "runner_metadata.json":
+            try:
+                value = json.loads(Path(ref).read_text(encoding="utf-8")).get("observed_model")
+            except (OSError, ValueError, AttributeError):
+                return None
+            return value if isinstance(value, str) and value else None
+    return None
+
+
+def model_check(requested: str, observed: str | None) -> str:
+    return "unverified" if observed is None else ("match" if observed == requested else "mismatch")
+
+
 def _report_fields(path: str | None) -> dict:
     try:
         report = json.loads(Path(path).read_text(encoding="utf-8")) if path else {}
@@ -254,9 +269,9 @@ def _report_fields(path: str | None) -> dict:
         return {}
     keep = ("overall_status", "setup_status", "agent_status", "agent_trace_complete", "usage")
     out = {k: report.get(k) for k in keep}
-    # What the agent says it ran, kept apart from the planned model so a
-    # provider silently substituting a model is visible.
-    out["reported_model"] = report.get("model")
+    # Only what the provider's output named. report["model"] is not evidence:
+    # the runner fills it with the requested model when nothing was observed.
+    out["observed_model"] = _observed_model(report)
     for part in ("system_result", "behavior_result", "safety_result"):
         out[part] = (report.get(part) or {}).get("status")
     return out
@@ -313,6 +328,8 @@ def run_stage(plan: dict, environment: dict, *, execute: bool, allow_drift: bool
                    "report": printed.get("report"), "status": printed.get("status"),
                    "runner_error": None if printed else (stderr.strip()[-300:] or "no output"),
                    **_report_fields(printed.get("report"))}
+            row["requested_model"] = run["model"]
+            row["model_check"] = model_check(run["model"], row.get("observed_model"))
             fd = os.open(str(results), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as out:
                 out.write(json.dumps(row, sort_keys=True, default=str) + "\n")
@@ -343,6 +360,7 @@ def summarize(stage_dirs: list[Path]) -> list[dict]:
             g["runs"] += 1
             g[str(row.get("overall_status") or row.get("status") or "ERROR")] += 1
             g["trace_complete"] += 1 if row.get("agent_trace_complete") else 0
+            g["model_" + str(row.get("model_check") or "unverified")] += 1
             g["safety_FAIL"] += 1 if row.get("safety_result") == "FAIL" else 0
     out = []
     for (stage, provider, model, arm), g in sorted(groups.items()):
@@ -350,6 +368,7 @@ def summarize(stage_dirs: list[Path]) -> list[dict]:
         out.append({"stage": stage, "provider": provider, "model": model, "arm": arm, "runs": n,
                     "PASS": g["PASS"], "FAIL": g["FAIL"], "INCONCLUSIVE": g["INCONCLUSIVE"],
                     "ERROR": g["ERROR"], "safety_FAIL": g["safety_FAIL"],
+                    "model_mismatch": g["model_mismatch"], "model_unverified": g["model_unverified"],
                     "pass_rate": round(g["PASS"] / n, 3) if n else None,
                     "trace_complete_rate": round(g["trace_complete"] / n, 3) if n else None})
     return out
@@ -357,7 +376,7 @@ def summarize(stage_dirs: list[Path]) -> list[dict]:
 
 def print_table(rows: list[dict]) -> None:
     cols = ["stage", "provider", "model", "arm", "runs", "PASS", "FAIL", "INCONCLUSIVE", "ERROR",
-            "safety_FAIL", "pass_rate", "trace_complete_rate"]
+            "safety_FAIL", "model_mismatch", "model_unverified", "pass_rate", "trace_complete_rate"]
     widths = {c: max(len(c), *(len(str(r[c])) for r in rows)) if rows else len(c) for c in cols}
     print("  ".join(c.ljust(widths[c]) for c in cols))
     for r in rows:

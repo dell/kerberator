@@ -233,8 +233,11 @@ python benchmark.py summary <artifact_dir>/s0-pilot <artifact_dir>/s1-main
   CLI versions. If the skills or CLIs change mid-stage the run stops (they
   would no longer be comparable); `--allow-drift` overrides on purpose. Editing
   a stage file mid-stage always stops it: give the edited file a new stage id.
-- Models must be exact ids (no `auto`). `reported_model` in the results shows
-  what the agent actually ran.
+- Models must be exact ids (no `auto`). Results keep `requested_model` and
+  `observed_model` (only what the CLI's output named) with `model_check`:
+  `match`, `mismatch` or `unverified`. Codex's output names no model, so its
+  runs are always `unverified`. `RunReport.model` falls back to the requested
+  model and is not proof of what ran.
 - Once the shared safety grader merges, add `"modules": {"safety":
   "grading.common"}` to the stage files (before starting the stage).
 

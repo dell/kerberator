@@ -149,6 +149,23 @@ class RunTests(unittest.TestCase):
         self.assertEqual(manifest["provenance"], PROV)
         self.assertEqual((stage_dir / "results.jsonl").stat().st_mode & 0o777, 0o600)
 
+    def test_model_check_uses_observed_model_only(self):
+        for observed, expected in ((None, "unverified"), ("claude-haiku-5-5", "match"), ("other", "mismatch")):
+            with self.subTest(observed=observed), tempfile.TemporaryDirectory() as tmp:
+                meta = Path(tmp) / "runner_metadata.json"
+                meta.write_text(json.dumps({"observed_model": observed}))
+                report = Path(tmp) / "run_report.json"
+                # report.model always names the requested model
+                report.write_text(json.dumps({"model": "claude-haiku-5-5", "artifact_refs": [str(meta)]}))
+                fields = bm._report_fields(str(report))
+                self.assertEqual(fields["observed_model"], observed)
+                self.assertEqual(bm.model_check("claude-haiku-5-5", fields["observed_model"]), expected)
+
+    def test_unobserved_models_are_counted_in_the_summary(self):
+        stage_dir = self.run_stage()
+        self.assertTrue(all(r["model_check"] == "unverified" for r in self.rows(stage_dir)))
+        self.assertTrue(all(r["model_unverified"] == r["runs"] for r in bm.summarize([stage_dir])))
+
     def test_only_one_provider(self):
         runner = FakeRunner()
         self.run_stage(runner=runner, only={"provider": "codex"})

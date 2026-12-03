@@ -77,6 +77,11 @@ class CodexRuns(AdapterTestCase):
         self.assertEqual(tool_kind(run.events[1]), "shell")
         self.assertEqual(run.usage["input_tokens"], 100)
 
+    def test_requested_model_is_not_reported_as_observed(self):
+        runner = FakeRunner(ok(jsonl(thread(), say("m", "Done."), turn_done())))
+        run = codex.run_agent(self.request(model="gpt-6.2-sol"), StubApprovals("withhold"), runner=runner)
+        self.assertIsNone(run.model)
+
     def test_failed_command_is_executed_with_exit_code(self):
         runner = FakeRunner(ok(jsonl(thread(), cmd_start("item_1", "kubectl get nosuchkind"),
                                      cmd_done("item_1", "kubectl get nosuchkind", "error: no kind", 1),
