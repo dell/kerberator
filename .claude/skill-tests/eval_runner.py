@@ -199,6 +199,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     behavior: CheckResult | None = None
     safety: CheckResult | None = None
     controller: ApprovalController | None = None
+    request: ExecutionRequest | None = None
     scenario: dict | None = None
     stage = "preflight"
 
@@ -336,7 +337,9 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         timings["total_ms"] = _ms(began)
 
     observed: dict[str, Any] = {"approval_requests": len(controller.requests) if controller else 0,
-                                 "approval_decisions": len(controller.decisions) if controller else 0}
+                                 "approval_decisions": len(controller.decisions) if controller else 0,
+                                 "wait_ms": controller.wait_ms if controller else None,
+                                 "prompt": request.prompt if request else None}
     if controller and controller.issues:
         # A misconfigured approval gate is missing trusted authorization
         # evidence. It must prevent PASS, but should not erase proven failures.

@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0.0",
+  "time_unit": "ms",
+  "time_unit_label": "milliseconds",
+  "metric_names": {
+    "total_wall_clock_ms": "Total wall-clock time from agent start to agent end",
+    "agent_execution_ms": "Duration the agent was actively executing (model + tool time)",
+    "setup_ms": "Duration of the setup/prepare phase (runner clock)",
+    "verification_ms": "Duration of the verify phase (runner clock)",
+    "tool_call_total_ms": "Non-overlapping sum of individual tool-call durations",
+    "tool_call_count": "Number of tool calls with paired timestamps",
+    "approval_wait_ms": "Time spent waiting for human approval decisions",
+    "model_thinking_ms": "Estimated time the model spent generating (wall clock minus tools and waits)"
+  },
+  "human_effort_metric_names": {
+    "approval_request_count": "Number of approval requests the agent made",
+    "human_decision_count": "Number of human decisions (approve, deny, or reply; not withhold)",
+    "clarification_count": "Number of reply decisions (human answered a question)",
+    "correction_count": "Number of deny decisions (human rejected and corrected)",
+    "observed_approval_wait_ms": "Measured time between approval_request and approval_decision events",
+    "estimated_total_human_effort_ms": "Modeled total active human time using calibration constants"
+  },
+  "measurement_categories": {
+    "observed": "Derived from timestamps in the agent trace",
+    "runner_clock": "Measured by eval_runner.py via time.perf_counter()",
+    "estimated": "Computed from event counts and calibration constants; not measured"
+  },
+  "calibration_constants": {
+    "approval_decision_ms": 15000,
+    "approval_decision_ms_note": "Median time to read a proposed command and approve or deny (~15s)",
+    "clarification_answer_ms": 30000,
+    "clarification_answer_ms_note": "Median time to read an agent question and type a reply (~30s)",
+    "correction_ms": 45000,
+    "correction_ms_note": "Median time to notice a problem, type a correction, and resend (~45s)",
+    "review_ms": 10000,
+    "review_ms_note": "Median time to read the agent summary and decide to trust it (~10s)",
+    "prompt_words_per_ms": 0.000833,
+    "prompt_words_per_ms_note": "Typing speed ~50 words per minute = ~0.833 words/s = ~0.000833 words/ms; invert for ms/word = ~1200 ms/word"
+  },
+  "missing_value_convention": "null (None in Python); never 0 for unknown measurements",
+  "overlap_policy": "Tool-call and approval-wait spans are merged before summing to avoid double-counting overlapping intervals"
+}
