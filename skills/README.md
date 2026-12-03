@@ -1,0 +1,50 @@
+# Kerberator Agent Skills
+
+This directory contains 15 agent skills for the Kerberator Kerberos operator.
+Each skill is an independent directory with a `SKILL.md` manifest that any
+compatible coding agent can discover and execute.
+
+## Install
+
+```bash
+npx skills add dell/kerberator --all
+```
+
+Contributors who clone the repo get the skills automatically — project-level
+symlinks in `.claude/`, `.agents/`, `.github/`, and `.windsurf/` point here.
+
+## Skill layout
+
+```
+skills/
+  kerberator-<name>/
+    SKILL.md        # Agent-readable manifest (required)
+    scripts/        # Executable scripts the skill invokes
+    references/     # Reference material the agent reads for context
+```
+
+## Available skills
+
+| Skill | Purpose |
+|-------|---------|
+| `kerberator-inspect` | Inspect Kerberator resources in a cluster |
+| `kerberator-diagnose-tenant` | Diagnose tenant health issues |
+| `kerberator-diagnose-auth-failure` | Diagnose Kerberos authentication failures |
+| `kerberator-diagnose-operator` | Diagnose operator health and readiness |
+| `kerberator-validate-config` | Validate Kerberator configuration |
+| `kerberator-rotate-keytab` | Rotate a principal's keytab |
+| `kerberator-create-tenant` | Create a new Kerberator tenant |
+| `kerberator-register-principal` | Register a new Kerberos principal |
+| `kerberator-remove-principal-or-tenant` | Remove a principal or tenant |
+| `kerberator-enable-disable-principal` | Enable or disable a principal |
+| `kerberator-update-tenant-principal` | Update tenant or principal configuration |
+| `kerberator-drain-node` | Drain Kerberos state from a node |
+| `kerberator-configure-node-targeting` | Configure daemon node targeting |
+| `kerberator-install-upgrade` | Install or upgrade Kerberator |
+| `kerberator-interpret-events` | Interpret Kerberator Kubernetes events |
+
+## Contributing a new skill
+
+1. Create `skills/kerberator-<name>/SKILL.md` following the Agent Skills standard
+2. Add scripts under `scripts/` and reference material under `references/`
+3. Add eval cases in `skill-tests/suites/` following the existing suite pattern
