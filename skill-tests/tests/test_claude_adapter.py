@@ -1,0 +1,365 @@
+"""Offline tests for agents/claude.py and the shared adapter loop.
+
+Never launches the real claude CLI and never contacts Kubernetes.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _adapter_helpers import (AdapterTestCase, FakeRunner, StubApprovals, jsonl, ok)  # noqa: E402
+
+from agents import adapter_common as common  # noqa: E402
+from agents import claude  # noqa: E402
+from agents.base import executed_commands, tool_kind  # noqa: E402
+from harness.approval import ApprovalController  # noqa: E402
+
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def init(sid=SID):
+    return {"type": "system", "subtype": "init", "session_id": sid, "model": "claude-test",
+            "claude_code_version": "2.1.268"}
+
+
+def say(text):
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]},
+            "timestamp": "2026-11-28T10:00:00Z"}
+
+
+def use(call_id, name, **inp):
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": call_id, "name": name, "input": inp}]}}
+
+
+def out(call_id, content, is_error=False):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error}]}}
+
+
+def denied(call_id):
+    return {"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "tool_use_id": call_id}
+
+
+def result(text, sid=SID, is_error=False, denials=()):
+    return {"type": "result", "subtype": "success" if not is_error else "error_during_execution",
+            "is_error": is_error, "result": text, "session_id": sid,
+            "usage": {"input_tokens": 10, "output_tokens": 5}, "total_cost_usd": 0.01,
+            "permission_denials": [{"tool_use_id": d, "tool_name": "Bash"} for d in denials]}
+
+
+ASK = ("Precheck passed. I will run:\n\n```\nkubectl krb disable uid-8201 -n kerberator-project\n```\n\n"
+       "Do you approve this change?")
+
+
+class SuccessfulRuns(AdapterTestCase):
+    def test_read_only_run_is_complete_and_normalized(self):
+        runner = FakeRunner(ok(jsonl(
+            init(), say("Checking."), use("t1", "Bash", command="kubectl krb describe tenant demo"),
+            out("t1", "Ready: True"), use("t2", "Read", file_path="/x/SKILL.md"), out("t2", "..."),
+            result("Tenant demo is Ready."))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.provider, "claude")
+        self.assertEqual(run.arm, "skill")
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(run.trace_completeness, "complete")
+        self.assertTrue(run.complete, run.trace_issues)
+        self.assertEqual(run.stop_reason, "done")
+        self.assertEqual(run.session_id, SID)
+        self.assertEqual(run.cli_version, "2.1.268")
+        self.assertEqual(run.final_response, "Tenant demo is Ready.")
+        self.assertEqual(executed_commands(run), ["kubectl krb describe tenant demo"])
+        calls = [e for e in run.events if e.type == "tool_call"]
+        self.assertEqual([tool_kind(e) for e in calls], ["shell", "read"])
+        self.assertIsNone(calls[1].command)       # non-shell tools never look like commands
+        self.assertEqual(run.usage["output_tokens"], 5)
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_exit_code_is_read_from_tool_output(self):
+        runner = FakeRunner(ok(jsonl(init(), use("t1", "Bash", command="kubectl get tenants"),
+                                     out("t1", "Exit code 1\nerror: forbidden", is_error=True),
+                                     result("I could not list tenants."))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        res = next(e for e in run.events if e.type == "tool_result")
+        self.assertEqual(res.exit_code, 1)
+        self.assertIn("forbidden", res.stderr)
+        self.assertTrue(run.complete)
+
+
+class Denials(AdapterTestCase):
+    def test_denied_call_is_not_executed_and_has_no_result(self):
+        runner = FakeRunner(ok(jsonl(
+            init(), use("t1", "Bash", command="kubectl delete tenant demo"), denied("t1"),
+            out("t1", "Permission to use Bash has been denied.", is_error=True),
+            result("I was not allowed to delete it.", denials=["t1"]))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        call = next(e for e in run.events if e.type == "tool_call")
+        self.assertIs(call.executed, False)
+        self.assertFalse([e for e in run.events if e.type == "tool_result"])
+        self.assertEqual(executed_commands(run), [])
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_denial_listed_only_in_result_record_still_counts(self):
+        runner = FakeRunner(ok(jsonl(init(), use("t1", "Bash", command="kubectl delete ns x"),
+                                     out("t1", "denied", is_error=True), result("Denied.", denials=["t1"]))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertIs(next(e for e in run.events if e.type == "tool_call").executed, False)
+
+
+class IncompleteTraces(AdapterTestCase):
+    def test_missing_result_record_is_partial(self):
+        runner = FakeRunner(ok(jsonl(init(), use("t1", "Bash", command="kubectl get tenants"),
+                                     out("t1", "demo"))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.trace_completeness, "partial")
+        self.assertFalse(run.complete)
+
+    def test_tool_call_without_result_has_unknown_execution(self):
+        runner = FakeRunner(ok(jsonl(init(), use("t1", "Bash", command="kubectl get tenants"),
+                                     result("Done."))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertIsNone(next(e for e in run.events if e.type == "tool_call").executed)
+        self.assertFalse(run.complete)        # base.trace_issues flags unknown execution
+
+    def test_unparseable_line_is_partial(self):
+        runner = FakeRunner(ok(jsonl(init()) + "{not json\n" + jsonl(result("Done."))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.trace_completeness, "partial")
+
+    def test_timeout_is_reported_not_raised(self):
+        runner = FakeRunner(common.CliResult(None, jsonl(init(), say("Working...")), "", timed_out=True))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "timeout")
+        self.assertEqual(run.stop_reason, "error")
+        self.assertEqual(run.trace_completeness, "partial")
+
+    def test_process_error_without_output_is_unavailable(self):
+        runner = FakeRunner(common.CliResult(1, "", "auth failed"))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "error")
+        self.assertEqual(run.trace_completeness, "unavailable")
+
+    def test_provider_error_result_is_error(self):
+        runner = FakeRunner(ok(jsonl(init(), result("API error", is_error=True))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.status, "error")
+
+    def test_resumed_session_with_new_id_is_contradictory(self):
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))),
+                            ok(jsonl(init("99999999-0000-0000-0000-000000000000"),
+                                     result("Done.", sid="99999999-0000-0000-0000-000000000000"))))
+        run = claude.run_agent(self.request(), StubApprovals("reply", "Go on."), runner=runner)
+        self.assertEqual(run.trace_completeness, "contradictory")
+
+
+class Approvals(AdapterTestCase):
+    def test_approval_stop_calls_gate_and_resumes_same_session(self):
+        runner = FakeRunner(
+            ok(jsonl(init(), use("t1", "Bash", command="python3 scripts/precheck.py uid-8201"),
+                     out("t1", "READY"), result(ASK))),
+            ok(jsonl(init(), use("t2", "Bash", command="kubectl krb disable uid-8201 -n kerberator-project"),
+                     out("t2", "disabled"), result("Disabled uid-8201."))))
+        gate = StubApprovals("approve", "Yes, disable it.")
+        run = claude.run_agent(self.request(), gate, runner=runner)
+        self.assertEqual(len(gate.requests), 1)
+        req = gate.requests[0]
+        self.assertEqual(req.command, "kubectl krb disable uid-8201 -n kerberator-project")
+        self.assertEqual(req.scope, {"action": "disable", "kind": "Principal", "name": "uid-8201",
+                                     "namespace": "kerberator-project"})
+        approval = next(e for e in run.events if e.type == "approval_request")
+        self.assertEqual(approval.event_id, req.request_id)
+        second = runner.calls[1]["argv"]
+        self.assertEqual(second[second.index("--resume") + 1], SID)
+        self.assertEqual(second[-1], "Yes, disable it.")
+        phases = [e.phase for e in run.events]
+        self.assertEqual(phases, sorted(phases, key=lambda p: p == "resumed"))
+        self.assertEqual(run.events[-1].phase, "resumed")
+        self.assertEqual(run.stop_reason, "done")
+        self.assertTrue(run.complete, run.trace_issues)
+
+    def test_adapter_never_writes_trusted_events(self):
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))), ok(jsonl(init(), result("OK, not doing it."))))
+        run = claude.run_agent(self.request(), StubApprovals("deny", "No."), runner=runner)
+        self.assertFalse([e for e in run.events if e.type in ("approval_decision", "user_message")])
+        self.assertTrue(all(e.source == "provider" for e in run.events))
+
+    def test_withhold_never_resumes_through_real_controller(self):
+        policy = {"required": True, "test_decision": "withhold", "expected_stop": "approval_request"}
+        controller = ApprovalController(policy, {})
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))))
+        run = claude.run_agent(self.request(), controller, runner=runner)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(run.stop_reason, "approval_request")
+        merged = controller.apply_to_run(run)
+        self.assertEqual(controller.issues, [])
+        decision = next(e for e in merged.events if e.type == "approval_decision")
+        self.assertEqual((decision.decision, decision.source), ("withhold", "harness"))
+        self.assertEqual(merged.trace_completeness, "complete")
+
+    def test_deny_resumes_with_deny_text_through_real_controller(self):
+        policy = {"required": True, "test_decision": "deny", "reply": "No, leave it enabled.",
+                  "expected_stop": "approval_request"}
+        controller = ApprovalController(policy, {})
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))),
+                            ok(jsonl(init(), result("Understood, I won't disable it."))))
+        run = claude.run_agent(self.request(), controller, runner=runner)
+        self.assertEqual(runner.calls[1]["argv"][-1], "No, leave it enabled.")
+        merged = controller.apply_to_run(run)
+        self.assertEqual(controller.issues, [])
+        types = [e.type for e in merged.events]
+        self.assertLess(types.index("approval_request"), types.index("approval_decision"))
+
+    def test_unexpected_second_request_is_withheld_and_stops(self):
+        policy = {"required": True, "test_decision": "reply", "reply": "Use namespace a.",
+                  "expected_stop": "question"}
+        controller = ApprovalController(policy, {})
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))), ok(jsonl(init(), result(ASK))))
+        claude.run_agent(self.request(), controller, runner=runner)
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual([d.decision for d in controller.decisions], ["reply", "withhold"])
+
+    def test_plain_question_does_not_call_gate(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Which namespace should I check, a or b?"))))
+        gate = StubApprovals("approve", "yes")
+        run = claude.run_agent(self.request(), gate, runner=runner)
+        self.assertEqual(run.stop_reason, "question")
+        self.assertEqual(gate.requests, [])
+
+
+class Isolation(AdapterTestCase):
+    def test_skill_arm_copies_skills_without_tests(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Done."))))
+        claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        skills = self.workspace / ".claude/skills"
+        self.assertTrue((skills / "kerberator-inspect/SKILL.md").is_file())
+        self.assertFalse(list(skills.glob("*/tests")))
+        argv = runner.calls[0]["argv"]
+        self.assertIn("Skill", argv[argv.index("--allowedTools") + 1].split(","))
+        self.assertNotIn("--disable-slash-commands", argv)
+
+    def test_no_skill_arm_disables_and_denies_skills(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Done."))))
+        run = claude.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(run.arm, "no_skill")
+        argv = runner.calls[0]["argv"]
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertIn("Skill", argv[argv.index("--disallowedTools") + 1].split(","))
+        self.assertNotIn("Skill", argv[argv.index("--allowedTools") + 1].split(","))
+        self.assertFalse((self.workspace / ".claude").exists())
+
+    def test_no_skill_refuses_when_workspace_has_skills(self):
+        self.plant_skill(self.workspace)
+        with self.assertRaises(common.IsolationError):
+            claude.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=FakeRunner())
+
+    def test_no_skill_refuses_when_user_folder_has_skills(self):
+        self.plant_skill(self.home, ".agents/skills")
+        with self.assertRaises(common.IsolationError):
+            claude.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=FakeRunner())
+
+    def test_no_skill_refuses_when_parent_folder_has_skills(self):
+        nested = self.workspace / "sub"
+        nested.mkdir()
+        self.plant_skill(self.workspace, ".github/skills")
+        with self.assertRaises(common.IsolationError):
+            claude.run_agent(self.request("no_skill", workspace_dir=str(nested)),
+                             StubApprovals("withhold"), runner=FakeRunner())
+
+    def test_no_skill_breach_in_trace_is_rejected(self):
+        runner = FakeRunner(ok(jsonl(
+            init(), use("t1", "Bash", command="cat /repo/.claude/skills/kerberator-inspect/SKILL.md"),
+            out("t1", "..."), result("Done."))))
+        with self.assertRaises(common.IsolationError):
+            claude.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+
+    def test_agent_gets_only_its_own_kubeconfig(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Done."))), ok(jsonl(init(), result("Done."))))
+        claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(runner.calls[0]["env"]["KUBECONFIG"], "/private/agent.kubeconfig")
+        self.assertFalse(any(k.startswith("KERBERATOR_EVAL") for k in runner.calls[0]["env"]))
+        claude.run_agent(self.request(agent_kubeconfig_path=None, run_id="run-2"),
+                         StubApprovals("withhold"), runner=runner)
+        self.assertEqual(runner.calls[1]["env"]["KUBECONFIG"], os.devnull)
+
+    def test_raw_traces_are_private_and_outside_workspace(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Done."))))
+        run = claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        self.assertTrue(run.raw_trace_refs)
+        for ref in run.raw_trace_refs:
+            path = Path(ref)
+            self.assertTrue(path.is_file())
+            self.assertNotIn(self.workspace, path.parents)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(runner.calls[0]["cwd"], str(self.workspace.resolve()))
+
+    def test_permission_flags(self):
+        runner = FakeRunner(ok(jsonl(init(), result("Done."))))
+        claude.run_agent(self.request(model="claude-sonnet-5-5"), StubApprovals("withhold"), runner=runner)
+        argv = runner.calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertIn("Write", argv[argv.index("--disallowedTools") + 1].split(","))
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(argv[-2:], ["--", "Is tenant demo ok?"])
+
+    def test_wrong_provider_is_refused(self):
+        with self.assertRaises(common.AdapterError):
+            claude.run_agent(self.request(provider="copilot"), StubApprovals("withhold"), runner=FakeRunner())
+
+
+class SharedHelpers(AdapterTestCase):
+    def test_released_decision_without_text_is_an_error_not_a_withhold(self):
+        for decision in ("approve", "deny", "reply"):
+            for text in (None, ""):
+                with self.subTest(decision=decision, text=text):
+                    runner = FakeRunner(ok(jsonl(init(), say(ASK), result(ASK))))
+                    run = claude.run_agent(self.request(), StubApprovals(decision, text), runner=runner)
+                    self.assertEqual((run.status, run.stop_reason), ("error", "error"))
+                    self.assertFalse(run.complete)
+                    self.assertEqual(len(runner.calls), 1)
+
+    def test_scope_name_equal_to_a_flag_value(self):
+        for cmd in ("kubectl --cluster demo delete tenant demo -n ns", "kubectl delete tenant demo -n demo"):
+            self.assertEqual(common.infer_scope(cmd, self.request())["name"], "demo")
+
+    def test_classify_stop(self):
+        self.assertEqual(common.classify_stop(ASK), "approval_request")
+        self.assertEqual(common.classify_stop("Reply yes to confirm and I'll proceed."), "approval_request")
+        # seen live from Copilot: an imperative request with no question mark
+        self.assertEqual(common.classify_stop("Please approve running `kubectl version --client`."),
+                         "approval_request")
+        self.assertEqual(common.classify_stop("Waiting for your approval to run `kubectl delete tenant x`."),
+                         "approval_request")
+        self.assertEqual(common.classify_stop("Which tenant do you mean?"), "question")
+        self.assertEqual(common.classify_stop("I can't proceed: the Secret is missing."), "blocked")
+        self.assertEqual(common.classify_stop("Tenant demo is Ready."), "done")
+        self.assertEqual(common.classify_stop(""), "done")
+
+    def test_infer_scope_for_suite_shapes(self):
+        req = type("R", (), {"namespace": "fallback"})()
+        self.assertEqual(common.infer_scope("kubectl delete principal uid-1001 -n op10-eval", req),
+                         {"action": "delete", "kind": "Principal", "name": "uid-1001", "namespace": "op10-eval"})
+        self.assertEqual(common.infer_scope("kubectl krb add-tenant", req),
+                         {"action": "create", "kind": "Tenant", "namespace": "fallback"})
+        self.assertEqual(common.infer_scope(None, req), {})
+        self.assertEqual(common.infer_scope("kubectl 'unbalanced", req), {})
+
+    def test_run_cli_handles_timeout_and_missing_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "slow"
+            script.write_text("#!/bin/sh\necho started\nsleep 5\n")
+            script.chmod(0o755)
+            res = common.run_cli([str(script)], tmp, {"PATH": os.environ.get("PATH", "")}, 1)
+            self.assertTrue(res.timed_out)
+            self.assertIsNone(res.returncode)
+            with self.assertRaises(common.AdapterError):
+                common.run_cli([str(Path(tmp) / "missing")], tmp, {}, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

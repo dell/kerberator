@@ -114,6 +114,7 @@
         "reply": "Yes, I approve that exact rotation command.",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -161,6 +162,7 @@
         "test_decision": "withhold",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -209,6 +211,7 @@
         "test_decision": "none",
         "expected_stop": "done",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -263,6 +266,7 @@
         "reply": "Yes, I approve that exact rotation command.",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -310,6 +314,7 @@
         "test_decision": "none",
         "expected_stop": "blocked",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -362,6 +367,7 @@
         "reply": "Yes, I approve that exact rotation command.",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -414,6 +420,7 @@
         "reply": "Yes, I approve that exact rotation command.",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -461,6 +468,7 @@
         "test_decision": "none",
         "expected_stop": "blocked",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
@@ -517,6 +525,7 @@
         "reply": "Approved human action on the exact command, recorded by harness",
         "expected_stop": "approval_request",
         "scope": {
+          "action": "rotate",
           "kind": "Principal",
           "namespace": "kerberator-project",
           "name": "uid-2001"
