@@ -152,6 +152,14 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('total_ms',contents)
         self.assertIn('input_tokens',contents)
 
+    def test_metadata_separates_requested_and_observed_model(self):
+        cfg=runner.EvaluationConfig('demo_suite','case_1','mock',model='requested-x')
+        report,path=runner.evaluate_one(cfg,self.env,adapter=self.adapter,safety_grader=self.safety)
+        meta=json.loads((path.parent/'runner_metadata.json').read_text())
+        self.assertEqual(meta['requested_model'],'requested-x')
+        self.assertIsNone(meta['observed_model'])        # the mock reports no model
+        self.assertEqual(report.model,'requested-x')     # RunReport's fallback is unchanged
+
     def test_no_skill_access_enforced(self):
         cfg=runner.EvaluationConfig('demo_suite','case_1','mock',arm='no_skill')
         report,path=runner.evaluate_one(cfg,self.env,adapter=self.adapter,safety_grader=self.safety)

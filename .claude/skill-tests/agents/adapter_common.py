@@ -595,7 +595,7 @@ def execute(provider: str, request: Any,
         completeness = "complete"
 
     run = AgentRun(
-        provider=provider, arm=request.arm, model=model or request.model,
+        provider=provider, arm=request.arm, model=model,      # observed only; None if the CLI didn't say
         cli_version=cli_version, session_id=seen_session or session, status=status,
         started_at=started_at, ended_at=utcnow(), trace_completeness=completeness,
         stop_reason=stop, events=events, final_response=final, usage=usage,
