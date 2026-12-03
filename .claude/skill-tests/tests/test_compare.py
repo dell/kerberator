@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SKILL_TESTS = Path(__file__).resolve().parents[1]
 if str(SKILL_TESTS) not in sys.path:
     sys.path.insert(0, str(SKILL_TESTS))
 
 from benchmarks.compare import compare_trials, markdown_summary, write_comparison, ComparisonError
+from benchmarks import compare as comparer
 from grading.results import RunReport, CheckResult, Finding
 
 
@@ -81,6 +84,10 @@ class CompareTest(unittest.TestCase):
 
     def test_all_six_trials_and_correct_status_rates(self):
         summary = compare_trials(self.index)
+        self.assertEqual(summary["completion"], {
+            "metadata_present": False,
+            "completion_state": "unverified_legacy_or_interrupted",
+        })
         self.assertEqual(summary["planned_trials"], 6)
         self.assertEqual(summary["totals"]["PASS"], 3)
         self.assertEqual(summary["totals"]["FAIL"], 2)
@@ -95,6 +102,19 @@ class CompareTest(unittest.TestCase):
         self.assertTrue(pair["comparable"])
         self.assertAlmostEqual(pair["skill_minus_no_skill_pass_percentage_points"], 33.33)
         self.assertTrue(summary["synthetic"])
+
+    def test_completion_metadata_is_exposed_and_validated(self):
+        completion = {
+            "schema_version": "1.0", "benchmark_id": self.bid,
+            "completion_state": "completed", "planned_trials": 6,
+            "attempted_trials": 6, "report_count": 6, "error_count": 0,
+        }
+        (self.folder / "completion.json").write_text(json.dumps(completion), encoding="utf-8")
+        self.assertEqual(compare_trials(self.index)["completion"]["completion_state"], "completed")
+        completion["attempted_trials"] = 5
+        (self.folder / "completion.json").write_text(json.dumps(completion), encoding="utf-8")
+        with self.assertRaises(ComparisonError):
+            compare_trials(self.index)
 
     def test_timing_tool_usage_and_human_effort(self):
         group = self.groups(compare_trials(self.index))["skill"]
@@ -269,6 +289,24 @@ class CompareTest(unittest.TestCase):
         self.assertNotIn("artifact_refs", serialized)
         self.assertNotIn(str(self.root), serialized)
         self.assertNotIn("secret", serialized)
+
+    def test_fdopen_failure_closes_descriptor_and_removes_partial_output(self):
+        path = self.folder / "fdopen-failure.json"
+        opened = []
+        real_open = os.open
+
+        def capture_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        with patch.object(comparer.os, "open", side_effect=capture_open), \
+                patch.object(comparer.os, "fdopen", side_effect=OSError("fdopen failed")):
+            with self.assertRaisesRegex(OSError, "fdopen failed"):
+                comparer._write_exclusive(path, "partial")
+        self.assertFalse(path.exists())
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
 
 if __name__ == "__main__":

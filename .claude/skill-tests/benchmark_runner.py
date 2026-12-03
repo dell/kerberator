@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
@@ -68,8 +69,12 @@ class BenchmarkConfig:
             raise ValueError("suite_cases must be a nonempty mapping")
         if not isinstance(self.arms, (tuple, list)) or not self.arms:
             raise ValueError("arms must contain skill and/or no_skill")
-        if len(set(self.arms)) != len(self.arms) or any(x not in _ARMS for x in self.arms):
+        arms = tuple(self.arms)
+        if (any(not isinstance(x, str) or x not in _ARMS for x in arms) or
+                len(set(arms)) != len(arms)):
             raise ValueError("arms must be unique and limited to skill/no_skill")
+        object.__setattr__(self, "arms", arms)
+        suite_cases: dict[str, tuple[str, ...]] = {}
         for suite, cases in self.suite_cases.items():
             _safe_id(suite, "suite_id")
             if isinstance(cases, (str, bytes)) or not isinstance(cases, (list, tuple)) or not cases:
@@ -80,6 +85,8 @@ class BenchmarkConfig:
                 _safe_id(case, "case_id")
             if len(set(cases)) != len(cases):
                 raise ValueError(f"suite {suite}: duplicate case IDs")
+            suite_cases[suite] = tuple(cases)
+        object.__setattr__(self, "suite_cases", MappingProxyType(suite_cases))
         if self.trial_count > self.max_trials:
             raise ValueError(
                 f"experiment requests {self.trial_count} trials, exceeding max_trials={self.max_trials}"
@@ -149,11 +156,27 @@ def _write_json_exclusive(path: Path, document: Mapping[str, Any]) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+    try:
+        with stream:
             json.dump(document, stream, indent=2, sort_keys=True)
             stream.write("\n")
     except BaseException:
         path.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(path: Path, document: Mapping[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        _write_json_exclusive(temporary, document)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
         raise
 
 
@@ -168,12 +191,16 @@ def _create_private_output_dir(env: Mapping[str, Any], benchmark_id: str) -> Pat
         raise ValueError("benchmark artifacts must be outside the agent workspace")
     base = root / "benchmarks"
     destination = base / benchmark_id
-    if base.resolve() != base and not base.resolve().is_relative_to(root):
+    if base.is_symlink() or base.resolve() != base or not base.resolve().is_relative_to(root):
         raise ValueError("benchmarks directory resolves outside artifact root")
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("benchmark_id already has an output directory; choose another ID")
     # Create only after all validation and opt-in checks have passed.
-    destination.mkdir(mode=0o700, parents=True, exist_ok=False)
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.is_symlink() or not base.is_dir() or base.resolve() != base:
+        raise ValueError("benchmarks directory must be a real directory")
+    base.chmod(0o700)
+    destination.mkdir(mode=0o700, exist_ok=False)
     destination.chmod(0o700)
     return destination
 
@@ -289,7 +316,13 @@ def run_benchmark(
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(index_path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as index:
+    try:
+        index_stream = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        index_path.unlink(missing_ok=True)
+        raise
+    with index_stream as index:
         for suite, case, arm, repetition, run_id in _trial_specs(config):
             outcome.attempted_trials += 1
             record: dict[str, Any] = {
@@ -349,6 +382,16 @@ def run_benchmark(
                 outcome.error_count += 1
             index.write(json.dumps(record, sort_keys=True) + "\n")
             index.flush()  # preserve prior trial records if interrupted
+    completion_state = "completed_with_errors" if outcome.error_count else "completed"
+    _write_json_atomic(output_dir / "completion.json", {
+        "schema_version": "1.0",
+        "benchmark_id": config.benchmark_id,
+        "completion_state": completion_state,
+        "planned_trials": outcome.planned_trials,
+        "attempted_trials": outcome.attempted_trials,
+        "report_count": outcome.report_count,
+        "error_count": outcome.error_count,
+    })
     return outcome
 
 

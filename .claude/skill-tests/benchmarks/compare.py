@@ -111,6 +111,42 @@ def _load_config(index: Path) -> tuple[dict[str, Any], Path]:
     return cfg, index.parent.parent.parent.resolve()
 
 
+def _load_completion(index: Path, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep legacy indexes readable, but never claim they were verified complete."""
+    path = index.parent / "completion.json"
+    if path.is_symlink():
+        raise ComparisonError("completion metadata must not be a symlink")
+    if not path.exists():
+        return {
+            "metadata_present": False,
+            "completion_state": "unverified_legacy_or_interrupted",
+        }
+    metadata = _read_json_file(path)
+    state = metadata.get("completion_state")
+    planned = metadata.get("planned_trials")
+    attempted = metadata.get("attempted_trials")
+    reports = metadata.get("report_count")
+    errors = metadata.get("error_count")
+    if (metadata.get("schema_version") != "1.0" or
+            metadata.get("benchmark_id") != cfg["benchmark_id"] or
+            state not in {"completed", "completed_with_errors"} or
+            planned != cfg["planned_trials"] or type(planned) is not int or
+            type(attempted) is not int or attempted != planned or
+            type(reports) is not int or reports < 0 or
+            type(errors) is not int or errors < 0 or reports + errors != attempted or
+            (state == "completed" and errors != 0) or
+            (state == "completed_with_errors" and errors == 0)):
+        raise ComparisonError("invalid or inconsistent completion metadata")
+    return {
+        "metadata_present": True,
+        "completion_state": state,
+        "planned_trials": planned,
+        "attempted_trials": attempted,
+        "report_count": reports,
+        "error_count": errors,
+    }
+
+
 def _num(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -181,6 +217,7 @@ def compare_trials(index_path: str | Path) -> dict[str, Any]:
     """
     index = Path(index_path)
     cfg, root = _load_config(index)
+    completion = _load_completion(index, cfg)
     groups: dict[tuple, dict[str, Any]] = {}
     slots: set[tuple[str, str, str, int]] = set()
     seen_ids: set[str] = set()
@@ -217,7 +254,7 @@ def compare_trials(index_path: str | Path) -> dict[str, Any]:
                 continue
             try:
                 run_id = _id(rec.get("run_id"), "run_id")
-                suite = _id(rec.get("suite_id"), "suite_id")
+                rec_suite = _id(rec.get("suite_id"), "suite_id")
                 case = _id(rec.get("case_id"), "case_id")
                 arm = rec.get("arm")
                 repeat = rec.get("repetition")
@@ -225,10 +262,10 @@ def compare_trials(index_path: str | Path) -> dict[str, Any]:
                     rec.get("benchmark_id") != cfg["benchmark_id"] or
                     rec.get("provider") != cfg["provider"] or
                     rec.get("requested_model") != cfg["model"] or
-                    suite not in cfg["suite_cases"] or case not in cfg["suite_cases"][suite] or
+                    rec_suite not in cfg["suite_cases"] or case not in cfg["suite_cases"][rec_suite] or
                     arm not in cfg["arms"] or type(repeat) is not int or not 1 <= repeat <= repetitions):
                     raise ComparisonError("trial metadata outside benchmark schedule")
-                slot = (suite, case, arm, repeat)
+                slot = (rec_suite, case, arm, repeat)
                 if run_id in seen_ids or slot in slots:
                     raise ComparisonError("duplicate run ID or trial slot")
                 seen_ids.add(run_id)
@@ -236,7 +273,7 @@ def compare_trials(index_path: str | Path) -> dict[str, Any]:
             except (ComparisonError, TypeError, KeyError) as exc:
                 issues.append({"line": line_num, "issue": "invalid_or_duplicate_trial_metadata"})
                 continue
-            group = groups[_group_key(suite, case, cfg["provider"], cfg["model"], arm)]
+            group = groups[_group_key(rec_suite, case, cfg["provider"], cfg["model"], arm)]
             group["indexed_trials"] += 1
             if rec.get("trial_state") == "error":
                 group["infrastructure_errors"] += 1
@@ -348,6 +385,7 @@ def compare_trials(index_path: str | Path) -> dict[str, Any]:
     return {
         "schema_version": "1.0", "benchmark_id": cfg["benchmark_id"],
         "execution_mode": cfg.get("execution_mode"),
+        "completion": completion,
         "provider": cfg["provider"], "requested_model": cfg["model"],
         "planned_trials": cfg["planned_trials"],
         "totals": {**{s: totals[s] for s in _STATUSES},
@@ -374,6 +412,8 @@ def markdown_summary(summary: Mapping[str, Any]) -> str:
     lines = ["# Kerberator benchmark comparison", "",
              f"Benchmark: `{_md(summary['benchmark_id'])}`",
              f"Mode: `{_md(summary['execution_mode'])}`" + (" (synthetic fixture results)" if summary["synthetic"] else ""), "",
+             f"Completion: **{_md(summary['completion']['completion_state'])}** "
+             "(legacy indexes without metadata may also be interrupted).",
              f"Planned: **{summary['planned_trials']}**; validated reports: **{totals['reported_trials']}**; unavailable: **{totals['unavailable_trials']}**.",
              f"PASS: **{totals['PASS']}**, FAIL: **{totals['FAIL']}**, INCONCLUSIVE: **{totals['INCONCLUSIVE']}**.",
              f"Infrastructure-error trials: **{totals['infrastructure_errors']}**; invalid reports: **{totals['invalid_reports']}**; missing index entries: **{totals['not_indexed']}**.",
@@ -410,7 +450,13 @@ def _write_exclusive(path: Path, text: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+        raise
+    try:
+        with stream:
             stream.write(text)
     except BaseException:
         path.unlink(missing_ok=True)

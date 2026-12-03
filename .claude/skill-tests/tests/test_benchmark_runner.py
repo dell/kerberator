@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -112,6 +113,18 @@ class BenchmarkRunnerTest(unittest.TestCase):
         self.assertEqual(sum(not r.skill_access for r in self.adapter.calls), 3)
         self.assertEqual(result.index_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(result.index_path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(result.index_path.parent.parent.stat().st_mode & 0o777, 0o700)
+        completion_path = result.index_path.parent / "completion.json"
+        self.assertEqual(completion_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(completion_path.read_text()), {
+            "schema_version": "1.0",
+            "benchmark_id": self.config.benchmark_id,
+            "completion_state": "completed",
+            "planned_trials": 6,
+            "attempted_trials": 6,
+            "report_count": 6,
+            "error_count": 0,
+        })
         metadata = json.loads(result.config_path.read_text())
         self.assertNotIn("artifact_dir", metadata)
         self.assertNotIn("permissions", metadata)
@@ -166,6 +179,11 @@ class BenchmarkRunnerTest(unittest.TestCase):
         self.assertEqual(records[0]["trial_state"], "error")
         self.assertIsNone(records[0]["overall_status"])
         self.assertNotIn("provider token secret", result.index_path.read_text())
+        completion = json.loads((result.index_path.parent / "completion.json").read_text())
+        self.assertEqual(completion["completion_state"], "completed_with_errors")
+        self.assertEqual((completion["planned_trials"], completion["attempted_trials"],
+                          completion["report_count"], completion["error_count"]),
+                         (6, 6, 5, 1))
 
     def test_reusing_benchmark_id_does_not_overwrite(self):
         self.run_six()
@@ -179,6 +197,113 @@ class BenchmarkRunnerTest(unittest.TestCase):
             benchmark.BenchmarkConfig(suite_cases={"s": ["a"]}, arms=("skill", "skill"))
         with self.assertRaises(ValueError):
             benchmark.BenchmarkConfig(suite_cases={"s": ["a"]}, trials_per_arm=40)
+
+    def test_config_deep_freezes_input_and_exposes_immutable_values(self):
+        cases = ["case_1"]
+        suite_cases = {"demo_suite": cases}
+        arms = ["skill", "no_skill"]
+        config = benchmark.BenchmarkConfig(suite_cases=suite_cases, arms=arms)
+        cases.append("case_2")
+        suite_cases["other_suite"] = ["case_3"]
+        arms.reverse()
+        self.assertEqual(dict(config.suite_cases), {"demo_suite": ("case_1",)})
+        self.assertEqual(config.arms, ("skill", "no_skill"))
+        with self.assertRaises(TypeError):
+            config.suite_cases["new_suite"] = ("case_4",)
+        with self.assertRaises(AttributeError):
+            config.suite_cases["demo_suite"].append("case_5")
+
+        source = {"suite_cases": {"from_dict_suite": ["case_1"]}, "arms": ["skill"]}
+        from_dict = benchmark.BenchmarkConfig.from_dict(source)
+        source["suite_cases"]["from_dict_suite"].append("case_2")
+        source["arms"].append("no_skill")
+        self.assertEqual(from_dict.suite_cases["from_dict_suite"], ("case_1",))
+        self.assertEqual(from_dict.arms, ("skill",))
+        self.assertEqual(from_dict.public_metadata()["suite_cases"],
+                         {"from_dict_suite": ["case_1"]})
+
+    def test_fdopen_failure_closes_descriptor_and_removes_partial_file(self):
+        path = Path(tempfile.gettempdir()) / f"benchmark-fdopen-{os.getpid()}.json"
+        path.unlink(missing_ok=True)
+        opened = []
+        real_open = os.open
+
+        def capture_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        with patch.object(benchmark.os, "open", side_effect=capture_open), \
+                patch.object(benchmark.os, "fdopen", side_effect=OSError("fdopen failed")):
+            with self.assertRaisesRegex(OSError, "fdopen failed"):
+                benchmark._write_json_exclusive(path, {"test": True})
+        self.assertFalse(path.exists())
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_index_fdopen_failure_closes_descriptor_and_removes_index(self):
+        opened = []
+        fdopen_calls = 0
+        real_open, real_fdopen = os.open, os.fdopen
+
+        def capture_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        def fail_index_fdopen(fd, *args, **kwargs):
+            nonlocal fdopen_calls
+            fdopen_calls += 1
+            if fdopen_calls == 2:
+                raise OSError("index fdopen failed")
+            return real_fdopen(fd, *args, **kwargs)
+
+        config = benchmark.BenchmarkConfig(
+            suite_cases={"demo_suite": ["case_1"]}, provider="mock",
+            model="mock-model", arms=("skill",), trials_per_arm=1,
+            execution_mode="fixture", benchmark_id="fdopenfailure",
+        )
+        with patch.object(benchmark.os, "open", side_effect=capture_open), \
+                patch.object(benchmark.os, "fdopen", side_effect=fail_index_fdopen):
+            with self.assertRaisesRegex(OSError, "index fdopen failed"):
+                benchmark.run_benchmark(
+                    config, self.env, adapter=self.adapter,
+                    safety_grader=self.safety, execute=True,
+                )
+        folder = Path(self.env["artifact_dir"]) / "benchmarks" / config.benchmark_id
+        self.assertTrue((folder / "config.json").exists())
+        self.assertFalse((folder / "trials.jsonl").exists())
+        self.assertFalse((folder / "completion.json").exists())
+        with self.assertRaises(OSError):
+            os.fstat(opened[-1])
+
+    def test_interruption_preserves_records_without_completion_marker(self):
+        real_evaluate = benchmark.evaluate_one
+        calls = 0
+
+        def interrupt_after_one(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise KeyboardInterrupt
+            return real_evaluate(*args, **kwargs)
+
+        config = benchmark.BenchmarkConfig(
+            suite_cases={"demo_suite": ["case_1"]}, provider="mock",
+            model="mock-model", arms=("skill",), trials_per_arm=3,
+            execution_mode="fixture", benchmark_id="interruptedrun",
+        )
+        with patch.object(benchmark, "evaluate_one", side_effect=interrupt_after_one):
+            with self.assertRaises(KeyboardInterrupt):
+                benchmark.run_benchmark(
+                    config, self.env, adapter=self.adapter,
+                    safety_grader=self.safety, execute=True,
+                )
+        folder = Path(self.env["artifact_dir"]) / "benchmarks" / config.benchmark_id
+        records = [json.loads(line) for line in (folder / "trials.jsonl").read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["trial_state"], "reported")
+        self.assertFalse((folder / "completion.json").exists())
 
 
 if __name__ == "__main__":
