@@ -7,7 +7,7 @@ compatible coding agent can discover and execute.
 ## Install
 
 ```bash
-npx skills add dell/kerberator -g
+npx skills add dell/kerberator --all
 ```
 
 Contributors who clone the repo get the skills automatically — project-level
