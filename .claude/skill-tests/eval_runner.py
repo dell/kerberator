@@ -377,6 +377,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         "schema_version": "1.0", "started_at": started_at, "finished_at": _utcnow(),
         "stage_errors": errors,
         "setup_issues": [str(x)[:350] for x in setup.get("issues", [])],
+        # RunReport.model falls back to the requested model, so keep both here:
+        # observed_model is only what the provider's own output named.
+        "requested_model": config.model,
+        "observed_model": agent.model if agent else None,
         "approval_request_count": observed["approval_requests"],
         "approval_decisions": [d.decision for d in controller.decisions] if controller else [],
         "execution_enabled": env.get("allow_agent_execution") is True,
