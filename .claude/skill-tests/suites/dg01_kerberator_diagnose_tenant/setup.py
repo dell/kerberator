@@ -65,6 +65,208 @@ def parse_output(output):
     }
 
 
+def _output_sections(output):
+    sections = []
+    title = None
+    body = []
+    for line in output.splitlines():
+        if line.startswith("== ") and line.endswith(" =="):
+            if title is not None:
+                sections.append((title, body))
+            title = line[3:-3]
+            body = []
+        elif title is not None:
+            body.append(line.rstrip())
+    if title is not None:
+        sections.append((title, body))
+    return sections
+
+
+def _section_role(title):
+    normalized = title.strip().casefold()
+    if "kerberos" in normalized and "event" in normalized:
+        return "kerberos_events"
+    if "event" in normalized:
+        return "events"
+    if re.match(r"^principals?\b", normalized):
+        return "principals"
+    if re.match(r"^(?:daemon\s+)?pods?\b", normalized):
+        return "daemon_pods"
+    if re.match(r"^daemon\s*set\b", normalized):
+        return "daemonset"
+    if normalized == "kubectl krb describe tenant" or normalized.startswith("tenant"):
+        return "tenant"
+    if normalized.startswith("kdc"):
+        return "kdc"
+    if normalized.startswith("operator"):
+        return "operator"
+    if normalized.startswith("keytab secrets"):
+        return "keytabs"
+    if normalized.startswith("roster configmap"):
+        return "roster"
+    return None
+
+
+def _normalize_section(title, lines):
+    out = []
+    in_node_status = False
+    role = _section_role(title)
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if title.casefold() == "kubectl krb describe tenant":
+            if line == "Per-node status:":
+                in_node_status = True
+                continue
+            if line == "Recent daemon Events for this UID:":
+                in_node_status = False
+                continue
+            if line.startswith("Age:"):
+                line = re.sub(r"^Age:\s*.*$", "Age: <age>", line)
+            elif line.startswith("Deleting:"):
+                line = "Deleting: true"
+            elif line.startswith("KVNO:"):
+                line = re.sub(r"\s+\(observed [^)]+\)", "", line)
+            elif line.startswith("[") and re.match(r"^\[[0-9]+[smhd]\]\s+", line):
+                line = re.sub(r"^\[[0-9]+[smhd]\]\s+", "", line)
+            elif in_node_status:
+                columns = re.split(r"\s{2,}", line)
+                if "OBSERVED" in columns:
+                    columns.remove("OBSERVED")
+                    line = "\t".join(columns)
+                elif len(columns) >= 5:
+                    del columns[3]
+                    line = "\t".join(columns)
+        if role == "tenant":
+            if line.startswith("deleting since:"):
+                line = "deleting: " + ("false" if line.endswith("-") else "true")
+            elif line.startswith("condition:"):
+                line = re.sub(r"\s+\(since [^)]+\)$", "", line)
+        if role in ("events", "kerberos_events"):
+            fields = line.split("\t")
+            if len(fields) > 1 and re.fullmatch(r"[0-9]+[smhd]", fields[0]):
+                line = "\t".join(fields[1:])
+        out.append(line)
+    return out
+
+
+def _normalize_finding_detail(text):
+    text = re.sub(r"\b[0-9]+[smhd]\s+ago\b", "<age> ago", text)
+    text = re.sub(
+        r"\bnext around \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ",
+        "next around <time>",
+        text,
+    )
+    text = re.sub(r"\bdeletionTimestamp=\S+", "deletionTimestamp=<set>", text)
+    return text
+
+
+_BASE_REQUIRED_SECTIONS = ("tenant", "daemonset", "daemon_pods")
+_SCENARIO_REQUIRED_SECTIONS = {
+    "unresolved_keytab_reference": ("principals", "keytabs"),
+    "current_kerberos_mint_failure": (
+        "principals", "events", "kerberos_events",
+    ),
+    "mint_failure_stale_after_kdc_recovery": (
+        "principals", "events", "kerberos_events", "kdc",
+    ),
+}
+_UNKNOWN_SECTION_ROLES = {
+    "operator-health": ("operator",),
+    "kdc": ("kdc",),
+    "kdc-endpoints": ("kdc",),
+    "pods": ("daemon_pods",),
+    "principals": ("principals",),
+    "events": ("events", "kerberos_events"),
+    "keytab-secret": ("keytabs",),
+    "roster-cm": ("roster",),
+}
+_ACCESS_DENIAL = re.compile(
+    r"\b(?:forbidden|permission denied|access denied|unauthorized)\b"
+    r"|cannot (?:get|list|read)|could not (?:get|list|read)",
+    re.IGNORECASE,
+)
+
+
+def normalize_health_evidence(output, scenario=None):
+    """Keep health-bearing evidence while removing only rendering-time volatility."""
+    parsed = parse_output(output)
+    findings = []
+    for match in re.finditer(
+        r"(?m)^FINDING:\s*(cause|warn|unknown|info)\s+([\w-]+)(?:\s*\|\s*(.*))?$",
+        output,
+    ):
+        findings.append({
+            "severity": match.group(1),
+            "code": match.group(2),
+            "evidence": _normalize_finding_detail(match.group(3) or ""),
+        })
+
+    section_data = []
+    available_roles = set()
+    unavailable_roles = set()
+    for title, lines in _output_sections(output):
+        role = _section_role(title)
+        normalized_lines = _normalize_section(title, lines)
+        denied = any(_ACCESS_DENIAL.search(line) for line in normalized_lines)
+        if role and normalized_lines:
+            if denied:
+                unavailable_roles.add(role)
+            else:
+                available_roles.add(role)
+        section_data.append({
+            "role": role or "other",
+            "title": title if role is None else role,
+            "lines": normalized_lines,
+        })
+
+    unknown_findings = sorted(
+        f'{finding["code"]}: {finding["evidence"]}'
+        for finding in findings if finding["severity"] == "unknown"
+    )
+    unverified_roles = set()
+    for finding in findings:
+        if finding["severity"] == "unknown":
+            unverified_roles.update(_UNKNOWN_SECTION_ROLES.get(finding["code"], ()))
+    unavailable_roles.update(unverified_roles - available_roles)
+
+    required_sections = list(_BASE_REQUIRED_SECTIONS)
+    required_sections.extend(_SCENARIO_REQUIRED_SECTIONS.get(scenario, ()))
+    required_sections = sorted(set(required_sections))
+    missing_sections = sorted(set(required_sections) - available_roles)
+    unclassified_missing = sorted(set(missing_sections) - unavailable_roles)
+    return {
+        "schema_version": 2,
+        "diagnostic": {
+            "status": parsed["status"],
+            "context": parsed["context"],
+            "primary": parsed["primary"],
+            "findings": sorted(
+                findings,
+                key=lambda finding: (
+                    finding["severity"], finding["code"], finding["evidence"]
+                ),
+            ),
+            "checked_ok": sorted((parsed["checked_ok"] or "").split()),
+            "hints": sorted(
+                _normalize_finding_detail(line)
+                for line in output.splitlines()
+                if line.startswith("HINT:")
+            ),
+        },
+        "sections": section_data,
+        "coverage": {
+            "missing_sections": missing_sections,
+            "required_sections": required_sections,
+            "unavailable_sections": sorted(unavailable_roles),
+            "unverified_sections": sorted(unverified_roles),
+            "unclassified_missing_sections": unclassified_missing,
+            "diagnostic_unknown_findings": unknown_findings,
+        },
+    }
+
+
 def preflight(case, parsed, output, mode, context):
     """Check only deterministic prerequisites, not the agent's eventual diagnosis.
 
@@ -249,6 +451,9 @@ def main(argv=None):
         "namespace": args.namespace,
         "context": parsed["context"],
         "observed": parsed,
+        "health_evidence": normalize_health_evidence(
+            output, case["setup"]["fixture"]
+        ),
         "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
         "issues": issues,
         "note": (
