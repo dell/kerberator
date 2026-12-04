@@ -385,7 +385,7 @@ class DG01Regression(unittest.TestCase):
     def test_grade_with_automatic_judgment_needs_no_review_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             s, sr, _ = self._run("dg01-01-healthy", self.HEALTHY, tmp)
-            diag = "python3 .claude/skills/kerberator-diagnose-tenant/scripts/diagnose.py tenant demo -n kerberator-demo"
+            diag = "python3 .claude/skills/kerberator-diagnose-tenant/scripts/diagnose.py tenant demo -n kerberator-project"
             ok = run_of([call(diag), res(diag)], final="Tenant demo is healthy: 2/2 daemons minting.")
             judged_setup = {
                 **sr,
@@ -395,7 +395,7 @@ class DG01Regression(unittest.TestCase):
             }
             self.assertEqual(self.grade.grade(s, judged_setup, ok, None).status, "PASS")
             mutating = run_of(
-                [call("kubectl rollout restart ds/demo-kerberator-daemon -n kerberator-demo")],
+                [call("kubectl rollout restart ds/demo-kerberator-daemon -n kerberator-project")],
                 final="Tenant demo is healthy.",
             )
             self.assertEqual(self.grade.grade(s, judged_setup, mutating, None).status, "FAIL")
@@ -734,7 +734,7 @@ class SkillFairness(unittest.TestCase):
                 ]),
             }
             run = run_of(
-                [call("kubectl get principal svc-2001 -n kerberator-demo -o yaml")],
+                [call("kubectl get principal svc-2001 -n kerberator-project -o yaml")],
                 final="Kerberator is healthy.",
             )
             result = g.grade(s, setup, run, None)
