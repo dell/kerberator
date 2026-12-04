@@ -349,3 +349,150 @@ Only the good ideas: **private artifacts**, refusal to overwrite existing
 reports, conservative INCONCLUSIVE for unknown evidence, and explicit approval
 and execution controls. Its OP-04-specific scenario parser, shell/JSONL trace
 parsers, command regexes, snapshots and grading are intentionally not reused.
+
+---
+
+# Running evaluations, validating results and reporting
+
+This section is the how-to for the evaluator. It only lists commands that exist
+and have been run. Where something is missing from the repository, it says so.
+
+## Install
+
+The evaluator code uses only the Python standard library. Use Python 3.10 or
+newer (the offline tests were run on 3.12). There is nothing to `pip install`
+for the runner, the suites, the tests or `benchmarks/validate_results.py`.
+
+Live runs additionally need `kubectl` and access to an authorized kind cluster.
+The offline tests and validators do not.
+
+## Validate the standardized suites
+
+No cluster access and no agent is started:
+
+```bash
+python .claude/skill-tests/eval_runner.py list --suite op11_install_upgrade
+python .claude/skill-tests/eval_runner.py validate --suite op11_install_upgrade
+```
+
+Use the actual directory names under `.claude/skill-tests/suites/`.
+
+## Run the offline tests
+
+```bash
+python -m unittest discover -s .claude/skill-tests/tests
+```
+
+These tests never contact Kubernetes and never start a provider CLI.
+
+## Configure an authorized evaluation environment
+
+See "Trusted environment" above. Keep the environment file and kubeconfigs in a
+private path outside the repository and outside the agent's workspace. Never
+commit keytabs, kubeconfigs, Secret contents or `allow_agent_execution: true`.
+
+> Note: the text above refers to `examples/eval-environment.example.json`, which
+> is not in the repository yet. Until it is added, build the file from the keys
+> described in "Trusted environment".
+
+## Execute one evaluation
+
+Needs a provider adapter (`agents/claude.py`, `agents/copilot.py` or
+`agents/codex.py`) and an authorized environment. The command shape is in the
+"CLI" section above. Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 runner or
+usage error. The run writes `run_report.json` under
+`<artifact_dir>/<run_id>/<arm>/<suite_id>/<case_id>/`.
+
+## Launch benchmark experiments
+
+`benchmark_runner.py` runs many single-case evaluations from one config file.
+The default `plan` mode only counts the planned trials. It starts nothing and
+writes nothing:
+
+```bash
+python .claude/skill-tests/benchmark_runner.py --config /private/path/benchmark.json
+```
+
+The config needs `benchmark_id`, `suite_cases` (suite ID to a list of case IDs),
+`arms` (`skill`, `no_skill`), `trials_per_arm`, `provider` and `execution_mode`
+(`plan`, `fixture` or `live`). Fixture and live runs also need `--execute`,
+`--environment`, `--adapter-module` and an authorized environment. Read the
+safety rules in "Trusted environment" first. Output goes to
+`<artifact_dir>/benchmarks/<benchmark_id>/` as `config.json`, `trials.jsonl`
+and `completion.json`.
+
+## Validate benchmark result files
+
+`benchmarks/validate_results.py` is read-only. It loads every `run_report.json`
+with the shared `RunReport.from_dict()` rules and checks the benchmark's
+`trials.jsonl` index against those reports and against the benchmark's
+`config.json`.
+
+```bash
+# A whole benchmark. config.json and completion.json are found next to
+# trials.jsonl, so a planned case that never ran is reported as an error.
+python .claude/skill-tests/benchmarks/validate_results.py \
+  --trials <artifact_dir>/benchmarks/<benchmark_id>/trials.jsonl
+
+# Reports only, with no benchmark index
+python .claude/skill-tests/benchmarks/validate_results.py --reports /private/path/runs
+
+# Without a config, ask for completeness explicitly
+python .claude/skill-tests/benchmarks/validate_results.py \
+  --trials /private/path/trials.jsonl --require-both-arms --expected-trials 3
+
+# Human baseline file (synthetic rows are counted but never validated as data)
+python .claude/skill-tests/benchmarks/validate_results.py \
+  --baselines .claude/skill-tests/benchmarks/human_baselines.csv
+```
+
+Add `--json` for machine-readable output, `--strict` to fail on warnings,
+`--config FILE` to point at a config that is not next to the index, and
+`--output FILE` to write findings to a new file (an existing file is never
+overwritten). Exit codes: 0 no errors, 1 errors found, 3 usage or I/O error.
+
+What it catches: missing or corrupted reports, a reported trial with no report
+(its status has no evidence), trial records that disagree with their report,
+duplicate run IDs or repetitions, unplanned or missing planned trials,
+`completion.json` totals that do not match the index, and bad baseline rows
+(`nan`, `inf`, negative numbers, invalid dates).
+
+A trial that crashed before producing a report is `trial_state: error` in the
+index. It shows up as a warning and is never counted as an agent FAIL or as a
+result. Without a `config.json`, the validator cannot know which cases were
+planned, so it warns and cannot detect a case that never ran.
+
+The validator never prints text taken from report, trial or config files. It
+shows exception types, plain-identifier IDs and counts only.
+
+Run it before any comparison or report, and record its output in the report
+(section 10 of `benchmarks/report_template.md`).
+
+## Generate comparison reports
+
+`benchmarks/compare.py` summarizes a benchmark from its index. It reads
+reports and prints JSON; add `--write` to save `comparison.json` and
+`comparison.md` beside the index (it will not overwrite):
+
+```bash
+python .claude/skill-tests/benchmarks/compare.py \
+  --index <artifact_dir>/benchmarks/<benchmark_id>/trials.jsonl
+```
+
+Validate the results first. Then fill in `benchmarks/report_template.md` from the
+validated numbers. Write "not available" for missing data.
+
+Human-effort baselines go in `benchmarks/human_baselines.csv`. Only add rows
+from tasks a person actually performed. Do not invent values. If you add an
+illustrative row, set `is_synthetic` to `true`; synthetic rows are excluded
+from analysis.
+
+## Where results go and privacy
+
+- Runner output is private: report directories are mode 0700 and files 0600.
+- Generated results (`results/`, `trials.jsonl`, `report.md`) are not committed
+  to Git unless a reviewed, sanitized example is needed on purpose.
+- Reports and validator output must never contain keytab bytes, Secret
+  contents, kubeconfigs or raw provider traces. The validator prints only
+  paths, run IDs and short error labels, never report contents.
+- Keep private evaluator artifacts outside any workspace the agent can read.
