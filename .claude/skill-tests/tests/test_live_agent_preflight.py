@@ -48,17 +48,37 @@ class LiveAgentPreflightTests(unittest.TestCase):
             stdout = "no\n" if verb == "patch" else "yes\n"
         return subprocess.CompletedProcess(argv, 0, stdout, "")
 
-    def test_checks_context_and_each_rbac_verb_independently(self):
+    def test_builds_exact_context_and_named_or_collection_rbac_commands(self):
         self.assertEqual(live_agent_preflight(self.environment, run=self.fake_run), [])
         self.assertEqual(len(self.calls), 4)
         commands = [call[0] for call in self.calls]
-        self.assertEqual(commands[0][-2:], ["config", "current-context"])
-        self.assertIn(["auth", "can-i", "get", "principals.kerberator.dell.com",
-                      "svc-2001", "--namespace", "kerberator-project"],
-                     [command[5:] for command in commands[1:]])
-        self.assertIn(["auth", "can-i", "list", "principals.kerberator.dell.com",
-                      "--namespace", "kerberator-project"],
-                     [command[5:] for command in commands[1:]])
+        self.assertEqual(
+            commands,
+            [
+                [
+                    "kubectl", "--kubeconfig", str(self.agent_kubeconfig),
+                    "config", "current-context",
+                ],
+                [
+                    "kubectl", "--kubeconfig", str(self.agent_kubeconfig),
+                    "--context", "agent-readonly", "auth", "can-i", "get",
+                    "principals.kerberator.dell.com/svc-2001",
+                    "--namespace", "kerberator-project",
+                ],
+                [
+                    "kubectl", "--kubeconfig", str(self.agent_kubeconfig),
+                    "--context", "agent-readonly", "auth", "can-i", "list",
+                    "principals.kerberator.dell.com",
+                    "--namespace", "kerberator-project",
+                ],
+                [
+                    "kubectl", "--kubeconfig", str(self.agent_kubeconfig),
+                    "--context", "agent-readonly", "auth", "can-i", "patch",
+                    "principals.kerberator.dell.com/svc-2001",
+                    "--namespace", "kerberator-project",
+                ],
+            ],
+        )
 
     def test_fails_closed_for_shared_or_broadly_readable_credentials(self):
         self.environment["agent_kubeconfig_path"] = str(self.evaluator_kubeconfig)

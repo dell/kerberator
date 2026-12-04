@@ -178,10 +178,9 @@ def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
     for index, check in enumerate(checks):
         argv = [
             "kubectl", "--kubeconfig", str(resolved_agent), "--context", context,
-            "auth", "can-i", check["verb"], check["resource"],
+            "auth", "can-i", check["verb"],
+            f"{check['resource']}/{check['name']}" if check.get("name") else check["resource"],
         ]
-        if check.get("name"):
-            argv.append(check["name"])
         if check.get("namespace"):
             argv.extend(["--namespace", check["namespace"]])
         try:
