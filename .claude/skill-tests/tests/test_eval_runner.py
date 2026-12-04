@@ -328,6 +328,36 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.suite.verify_environment['context'], 'evaluator-context')
         self.assertEqual(self.suite.verify_kubeconfig, '/evaluator/admin.kubeconfig')
 
+    def test_judge_receives_only_trusted_agent_context_and_namespace(self):
+        self.case.update(
+            suite_id='dg02_auth_failure',
+            case_id='dg02-01-healthy',
+        )
+        self.env.update(
+            mode='live',
+            allow_fixture_mutation=False,
+            kubeconfig_path='/evaluator/admin.kubeconfig',
+            context='evaluator-context',
+            agent_kubeconfig_path='/agent/readonly.kubeconfig',
+            agent_context='agent-readonly-context',
+            namespace='kerberator-project',
+        )
+        judge = FakeJudge(self.suite)
+        with patch.object(runner.envlib, 'live_agent_preflight', return_value=[]):
+            self.evaluate_with_judge(judge=judge)
+
+        trusted = judge.calls[0][0]['_trusted_metadata']
+        self.assertEqual(
+            trusted,
+            {
+                'agent_context': 'agent-readonly-context',
+                'namespace': 'kerberator-project',
+            },
+        )
+        self.assertNotIn('kubeconfig_path', trusted)
+        self.assertNotIn('agent_kubeconfig_path', trusted)
+        self.assertNotIn('evaluator-context', json.dumps(trusted))
+
     def test_no_skill_rejected_without_adapter_isolation(self):
         cfg=runner.EvaluationConfig('demo_suite','case_1','mock',arm='no_skill')
         self.adapter.supports_no_skill=False

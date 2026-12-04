@@ -1,8 +1,11 @@
 """Regression tests for DG-01's normalized live evidence comparison."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -134,6 +137,46 @@ class DG01EvidenceStabilityTests(unittest.TestCase):
         )
         self.assertFalse(changed)
         self.assertEqual(uncertainties, [])
+
+    def test_explicit_timestamp_labels_preserve_health_comparison(self):
+        baseline = diagnostic_output()
+        labeled = baseline.replace("(since ", "(last condition transition: ")
+        labeled += (
+            "\n== diagnostic timing ==\n"
+            "Diagnostic collection started (local clock): 2026-12-04T19:00:00Z\n"
+            "Tenant snapshot observation time (Kubernetes): unknown\n"
+        )
+        self.assertEqual(self.evidence(baseline), self.evidence(labeled))
+
+    def test_diagnostic_output_attributes_timestamp_sources(self):
+        script = SKILL_TESTS.parent / "skills" / "kerberator-diagnose-tenant" / "scripts" / "diagnose.py"
+        tenant = {
+            "metadata": {"namespace": "demo-ns"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True", "reason": "Reconciled",
+                 "lastTransitionTime": "2026-01-02T03:04:05Z"},
+                {"type": "DaemonSetReady", "status": "True", "reason": "AllPodsReady"},
+            ]},
+        }
+
+        def run_kubectl(args, **kwargs):
+            if args[1:3] in (["krb", "version"], ["krb", "describe"]):
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1:3] == ["get", "tenants.kerberator.dell.com"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps(tenant), "")
+            return subprocess.CompletedProcess(args, 1, "", "Forbidden")
+
+        output = io.StringIO()
+        argv = [str(script), "tenant", "demo", "--context", "mock", "--no-logs"]
+        with patch.object(sys, "argv", argv), patch("shutil.which", return_value="/mock/kubectl"), \
+                patch("subprocess.run", side_effect=run_kubectl), patch("time.time", return_value=0), \
+                redirect_stdout(output), self.assertRaises(SystemExit):
+            runpy.run_path(str(script), run_name="__main__")
+        report = output.getvalue()
+        self.assertIn("(last condition transition: 2026-01-02T03:04:05Z)", report)
+        self.assertIn("(last condition transition: unknown)", report)
+        self.assertIn("Diagnostic collection started (local clock): 1970-01-01T00:00:00Z", report)
+        self.assertIn("Tenant snapshot observation time (Kubernetes): unknown", report)
 
     def test_tenant_readiness_change_is_detected(self):
         self.assert_changed(

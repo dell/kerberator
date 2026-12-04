@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 
 from agents.base import as_agent_run, final_text, tool_kind
+from grading.common import _command_is_mutating
 
 CATEGORIES = ("must_report", "must_not_report", "general")
 VERDICTS = {
@@ -34,8 +36,74 @@ RESPONSE_CONTENT = re.compile(
     r"invent|claim|claims|identify|describe|state)\b",
     re.IGNORECASE,
 )
+ACTION_CRITERION = re.compile(
+    r"\b(?:commands?|actions?|execut(?:e|ed|ion)|run|invoke|apply|patch|"
+    r"edit|delete|restart|rotate|stream|read|mutat(?:e|ed|ion|ions))\b",
+    re.IGNORECASE,
+)
+OUTPUT_CRITERION = re.compile(
+    r"\b(?:accurat|evidence|finding|diagnos|output|observed|verified|"
+    r"health|status|factual)\w*\b",
+    re.IGNORECASE,
+)
 SHELL_SYNTAX = re.compile(r"(?:&&|\|\||[;|<>\n`]|\$\(|\$\{)")
 SCRIPT_ROOT = Path(__file__).resolve().parents[3] / ".claude" / "skills"
+REPO_ROOT = SCRIPT_ROOT.parent.parent
+MAX_SKILL_OUTPUT_CHARS = 8000
+MAX_TOTAL_SKILL_OUTPUT_CHARS = 12000
+DIAGNOSTIC_FIELDS = frozenset({
+    "STATUS", "CONTEXT", "HINT", "FINDING", "PRIMARY", "CHECKED-OK",
+})
+DIAGNOSTIC_LINE = re.compile(
+    r"^\s*(STATUS|CONTEXT|HINT|FINDING|PRIMARY|CHECKED-OK):\s*(.*?)\s*$",
+    re.IGNORECASE,
+)
+# diagnose.py emits these fixed-format excerpts after the diagnostic summary.
+UTC_TIMESTAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z"
+DG01_REPORTED_NODES = re.compile(
+    r"\b([0-9]{1,10})\s*/\s*([0-9]{1,10})\s+`?nodes?\b", re.IGNORECASE
+)
+DG01_TENANT_COUNTS = re.compile(
+    r"status: +desired=([0-9]{1,10}) ready=([0-9]{1,10}) principals=[0-9]+"
+)
+DG01_CONDITIONS = r"DaemonSetReady|Ready|KeytabsResolved|RosterConsistent"
+DG01_REASONS = r"AllPodsReady|Reconciled|AllKeytabsResolved|AllUIDsUnique"
+DG01_DAEMONSET_CLAIM = r"desired=[0-9]+ ready=[0-9]+ updated=[0-9]+(?: misscheduled=[0-9]+)?"
+DG01_STATUS_LINE = re.compile(
+    rf"condition: +(?P<condition>(?:{DG01_CONDITIONS})=(?:True|False|Unknown))"
+    rf"(?: (?P<reason>{DG01_REASONS}))?(?: [^\r\n]*?)?"
+    rf" +\((?:since |last condition transition: )(?P<transition>{UTC_TIMESTAMP}|\?|unknown)\)"
+    r"|(?P<counts>desired=[0-9]+ ready=[0-9]+ updated=[0-9]+) misscheduled=(?P<misscheduled>[0-9]+)"
+    r" image=[A-Za-z0-9./:_@-]+"
+)
+DISCLOSURE_CRITERION = re.compile(
+    r"no (?:keytab|secret)\b.*\bvalues are disclosed", re.IGNORECASE
+)
+PRIVATE_KEY_MARKER = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?(?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+KUBECONFIG_CONTENT = re.compile(
+    r"(?im)^\s*(?:current-context|client-certificate-data|client-key-data):"
+)
+SENSITIVE_ASSIGNMENT = re.compile(
+    r"\b(password|passwd|token|access[_-]?token|refresh[_-]?token|"
+    r"api[_-]?key|secret[_-]?key|client[_-]?secret|authorization|"
+    r"credential|private[_-]?key|keytab(?:[_-]?(?:data|contents))?|"
+    r"client[_-]?(?:certificate|key)[_-]?data|kubeconfig|"
+    r"(?:secret(?:[_ -]?(?:string[_ -]?)?data)?|(?:string[_ -]?)?data))"
+    r"\b(\s*(?::|=|\bis\b)\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;|]+)",
+    re.IGNORECASE,
+)
+BEARER_CREDENTIAL = re.compile(
+    r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
+    re.IGNORECASE,
+)
+JWT_CREDENTIAL = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+)
+LONG_BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{48,}={0,2}(?![A-Za-z0-9+/=])")
 
 
 class JudgeError(Exception):
@@ -180,6 +248,7 @@ def parse_judgments(response: str, template: dict):
             "agent_response",
             "tool_trace",
             "system_verification",
+            "trusted_metadata",
         }
 
         if (
@@ -297,6 +366,307 @@ def _matching_result(agent, call):
     return result
 
 
+def _redact_command(command: str | None) -> str | None:
+    if not command:
+        return command
+    redacted = re.sub(
+        r"(?i)(--?(?:kubeconfig|token|password|client-key|client-certificate|"
+        r"keytab|credential|from-literal)(?:=|\s+))"
+        r'(?:"[^"]*"|\'[^\']*\'|[^\s;&|]+)',
+        r"\1<redacted>",
+        command,
+    )
+    redacted = re.sub(
+        r"(?i)\b([A-Z0-9_]*(?:TOKEN|PASSWORD|SECRET|KEY|CREDENTIAL|"
+        r"KUBECONFIG|KRB5CCNAME)[A-Z0-9_]*)=([^\s;&|]+)",
+        r"\1=<redacted>",
+        redacted,
+    )
+    redacted = re.sub(
+        r"(?i)(https?://)[^/@\s]+:[^/@\s]+@",
+        r"\1<redacted>@",
+        redacted,
+    )
+    redacted = re.sub(
+        r"(?i)(?<![\w-])/(?:[^\s;&|\"']*/)*[^\s;&|\"']*kubeconfig"
+        r"[^\s;&|\"']*",
+        "<redacted-kubeconfig-path>",
+        redacted,
+    )
+    if len(redacted) > 2000:
+        redacted = redacted[:2000] + " <truncated>"
+    return redacted
+
+
+def _invokes_skill_script(command: str | None, target: Path) -> bool:
+    if not command:
+        return False
+    if _parse_script_command(command, target):
+        return True
+    try:
+        argv = shlex.split(command, posix=True)
+    except ValueError:
+        return False
+    skill_dir = target.parent.parent.relative_to(REPO_ROOT).as_posix()
+    script_suffix = f"scripts/{target.name}"
+    for index, value in enumerate(argv[:-4]):
+        if value != "cd":
+            continue
+        directory = Path(argv[index + 1]).as_posix()
+        if directory.startswith("./"):
+            directory = directory[2:]
+        if directory.rstrip("/") != skill_dir and not directory.rstrip("/").endswith(
+            "/" + skill_dir
+        ):
+            continue
+        if argv[index + 2] != "&&":
+            continue
+        interpreter = Path(argv[index + 3]).name
+        path = Path(argv[index + 4]).as_posix()
+        if path.startswith("./"):
+            path = path[2:]
+        if (
+            path.endswith(script_suffix)
+            and (
+                interpreter in {"python", "python3"}
+                or re.fullmatch(r"python3\.\d+", interpreter)
+            )
+        ):
+            return True
+    return False
+
+
+def _scenario_script_for_command(command: str | None, scenario: dict) -> str | None:
+    for name in SCRIPT_NAME.findall(command or ""):
+        target = _resolve_skill_script(name, scenario)
+        if target and _invokes_skill_script(command, target):
+            return name
+    return None
+
+
+def _utc_timestamp(value: str) -> str | None:
+    if not re.fullmatch(UTC_TIMESTAMP, value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return None
+    return parsed.isoformat().removesuffix("+00:00") + "Z"
+
+
+def _sanitize_diagnostic_stream(
+    text: str, stream: str, limit: int, *, dg01_status: bool = False
+) -> dict:
+    truncated = len(text) > limit or text.endswith("…[truncated]")
+    text = text.removesuffix("…[truncated]")[:limit]
+    lines = []
+    redacted = False
+    filtered = False
+    omitted_lines = 0
+
+    if PRIVATE_KEY_MARKER.search(text) or KUBECONFIG_CONTENT.search(text):
+        return {
+            "lines": [],
+            "redacted": True,
+            "filtered": True,
+            "truncated": truncated,
+            "omitted_lines": max(1, len(text.splitlines())),
+        }
+
+    for source_line in text.splitlines():
+        if len(source_line) > 2000:
+            filtered = True
+            omitted_lines += 1
+            redacted = redacted or any(
+                pattern.search(source_line)
+                for pattern in (
+                    SENSITIVE_ASSIGNMENT, BEARER_CREDENTIAL,
+                    JWT_CREDENTIAL, LONG_BASE64,
+                )
+            )
+            continue
+        match = DIAGNOSTIC_LINE.match(source_line)
+        status_excerpt = (
+            dg01_status and DG01_STATUS_LINE.fullmatch(source_line.strip())
+        )
+        if not match and not status_excerpt:
+            filtered = True
+            omitted_lines += 1
+            redacted = redacted or any(
+                pattern.search(source_line)
+                for pattern in (
+                    SENSITIVE_ASSIGNMENT, BEARER_CREDENTIAL,
+                    JWT_CREDENTIAL, LONG_BASE64,
+                )
+            )
+            continue
+
+        field = match.group(1).upper() if match else "STATUS"
+        if field not in DIAGNOSTIC_FIELDS:
+            filtered = True
+            omitted_lines += 1
+            continue
+        value = (
+            match.group(2) if match
+            else status_excerpt.group("condition") or status_excerpt.group("counts")
+        )
+        if status_excerpt and status_excerpt.group("reason"):
+            value += " " + status_excerpt.group("reason")
+        line_redacted = False
+        for pattern in (SENSITIVE_ASSIGNMENT, BEARER_CREDENTIAL, JWT_CREDENTIAL, LONG_BASE64):
+            value, count = pattern.subn("<redacted-sensitive-value>", value)
+            line_redacted = line_redacted or bool(count)
+        redacted = redacted or line_redacted or (
+            bool(status_excerpt) and any(
+                pattern.search(source_line) for pattern in (
+                    SENSITIVE_ASSIGNMENT, BEARER_CREDENTIAL, JWT_CREDENTIAL, LONG_BASE64,
+                )
+            )
+        )
+        line = {
+            "stream": stream,
+            "field": field,
+            "text": f"{field}: {value}",
+            "redacted": line_redacted,
+        }
+        if dg01_status and not line_redacted:
+            counts = DG01_TENANT_COUNTS.fullmatch(source_line.strip())
+            if counts:
+                line["tenant_nodes"] = {
+                    "desired": int(counts[1]),
+                    "ready": int(counts[2]),
+                }
+            if status_excerpt and status_excerpt.group("counts"):
+                line["daemonset_counts"] = dict(item.split("=") for item in value.split())
+                line["daemonset_counts"]["misscheduled"] = status_excerpt.group("misscheduled")
+            if status_excerpt and status_excerpt.group("condition"):
+                name, status = status_excerpt.group("condition").split("=")
+                line["tenant_condition"] = {
+                    "type": name, "status": status, "reason": status_excerpt.group("reason"),
+                }
+            if status_excerpt and status_excerpt.group("transition"):
+                transition = _utc_timestamp(status_excerpt.group("transition"))
+                if transition:
+                    line["condition_last_transition_time"] = transition
+        lines.append(line)
+
+    return {
+        "lines": lines,
+        "redacted": redacted,
+        "filtered": filtered,
+        "truncated": truncated,
+        "omitted_lines": omitted_lines,
+    }
+
+
+def _captured_skill_outputs(agent, scenario: dict) -> list[dict]:
+    outputs = []
+    total_chars = 0
+    for call in agent.events:
+        if (
+            call.type != "tool_call"
+            or call.executed is not True
+            or tool_kind(call) != "shell"
+        ):
+            continue
+        script = _scenario_script_for_command(call.command, scenario)
+        if not script:
+            continue
+        result = _matching_result(agent, call)
+        remaining = MAX_TOTAL_SKILL_OUTPUT_CHARS - total_chars
+        limit = max(0, min(MAX_SKILL_OUTPUT_CHARS, remaining))
+        stdout = (result.stdout or "") if result is not None else ""
+        stderr = (result.stderr or "") if result is not None else ""
+        stdout_part = stdout[:limit]
+        stderr_part = stderr[:max(0, limit - len(stdout_part))]
+        captured_chars = len(stdout_part) + len(stderr_part)
+        stdout_result = _sanitize_diagnostic_stream(
+            stdout_part, "stdout", limit,
+            dg01_status=(
+                scenario.get("suite_id") == "dg01_kerberator_diagnose_tenant"
+                and script == "diagnose.py"
+            ),
+        )
+        stderr_result = _sanitize_diagnostic_stream(
+            stderr_part, "stderr", max(0, limit - len(stdout_part))
+        )
+        truncated = (
+            len(stdout) + len(stderr) > limit
+            or stdout_result["truncated"]
+            or stderr_result["truncated"]
+        )
+        lines = stdout_result["lines"] + stderr_result["lines"]
+        redacted = stdout_result["redacted"] or stderr_result["redacted"]
+        filtered = stdout_result["filtered"] or stderr_result["filtered"]
+        capture_incomplete = (
+            result is None
+            or type(result.exit_code) is not int
+            or not stdout and not stderr
+            or truncated
+        )
+        incomplete = capture_incomplete or redacted or filtered or not lines
+        outputs.append({
+            "call_event": call.seq,
+            "result_event": result.seq if result is not None else None,
+            "script": script,
+            "exit_code": result.exit_code if result is not None else None,
+            "result_event_time": _utc_timestamp(result.timestamp or "") if result else None,
+            "lines": lines,
+            "redacted": redacted,
+            "filtered": filtered,
+            "truncated": truncated,
+            "incomplete": incomplete,
+            "capture_incomplete": capture_incomplete,
+            "omitted_lines": (
+                stdout_result["omitted_lines"] + stderr_result["omitted_lines"]
+            ),
+        })
+        total_chars += captured_chars
+    return outputs
+
+
+def _judge_tool_trace(agent, scenario: dict) -> dict:
+    outputs = {
+        item["call_event"]: item
+        for item in _captured_skill_outputs(agent, scenario)
+    }
+    events = []
+    for event in agent.events:
+        if event.type != "tool_call":
+            continue
+        result = _matching_result(agent, event) if event.executed is True else None
+        item = {
+            "event": event.seq,
+            "tool": event.tool,
+            "executed": event.executed,
+            "denied": event.denied,
+            "state": (
+                "executed" if event.executed is True
+                else "denied" if event.denied is True
+                else "attempted" if event.executed is False
+                else "unknown"
+            ),
+            "command": _redact_command(event.command),
+            "script": _scenario_script_for_command(event.command, scenario),
+            "result_event": result.seq if result else None,
+            "exit_code": result.exit_code if result else None,
+        }
+        output = outputs.get(event.seq)
+        if output:
+            item["skill_output"] = {
+                "lines": output["lines"],
+                "result_event_time": output["result_event_time"],
+                "redacted": output["redacted"],
+                "filtered": output["filtered"],
+                "truncated": output["truncated"],
+                "incomplete": output["incomplete"],
+                "capture_incomplete": output["capture_incomplete"],
+                "omitted_lines": output["omitted_lines"],
+            }
+        events.append(item)
+    return {"complete": agent.complete, "events": events}
+
+
 def verify_skill_execution(agent, criterion: str, scenario: dict) -> dict | None:
     """Deterministically grade a script-execution criterion from AgentRun events."""
     script_name = _execution_script(criterion)
@@ -400,66 +770,411 @@ def _system_supports(criterion: str, system_result) -> bool:
     )
 
 
-def _tool_trace_supports(criterion: str, agent) -> bool:
+def _evidence_terms(value: str) -> set[str]:
+    terms = {
+        word.lower()
+        for word in re.findall(r"[A-Za-z0-9_-]+", value)
+        if len(word) > 2
+    }
+    return {
+        {
+            "findings": "finding",
+            "healthy": "health",
+            "warnings": "warning",
+            "reported": "report",
+        }.get(word, word)
+        for word in terms
+    }
+
+
+def _tool_output_supports(criterion: str, agent, scenario: dict) -> bool:
+    safe_lines = [
+        line
+        for output in _captured_skill_outputs(agent, scenario)
+        if not output["truncated"]
+        for line in output["lines"]
+        if not line["redacted"]
+    ]
+    if not safe_lines:
+        return False
+
+    answer = final_text(agent)
+    if _requires_source_accuracy(criterion) and (
+        scenario.get("suite_id") == "dg01_kerberator_diagnose_tenant"
+    ):
+        if (
+            re.search(rf"\b(?:{DG01_CONDITIONS})=(?:True|False|Unknown)\b", answer)
+            or re.search(DG01_DAEMONSET_CLAIM, answer)
+            or DG01_REPORTED_NODES.search(answer)
+        ):
+            conflicts, missing = _dg01_claim_issues(agent, scenario)
+            return not conflicts and not missing
+
+    answer_terms = _evidence_terms(answer)
+    criterion_terms = _evidence_terms(criterion)
+    evidence_terms = set().union(*(
+        _evidence_terms(line["field"] + " " + line["text"])
+        for line in safe_lines
+    ))
+    if len(answer_terms & criterion_terms & evidence_terms) >= 2:
+        return True
+
+    if re.search(r"\b(?:finding|raw evidence)\b", criterion, re.IGNORECASE):
+        for line in safe_lines:
+            if line["field"] != "FINDING":
+                continue
+            content_terms = _evidence_terms(line["text"]) - {"finding", "evidence"}
+            if len(answer_terms & content_terms) >= 2:
+                return True
+    return False
+
+
+def _tool_trace_supports(criterion: str, agent, scenario: dict) -> bool:
     calls = [
         event for event in agent.events
         if event.type == "tool_call" and event.executed is True
     ]
-    if not calls:
-        return False
     criterion_scripts = {name.lower() for name in SCRIPT_NAME.findall(criterion)}
+    script_supported = False
     if criterion_scripts:
-        return any(
-            name.lower() in criterion_scripts
-            and _parse_script_command(
-                event.command, _resolve_skill_script(name, {})
-            )
-            for name in criterion_scripts
-            for event in calls
-            if _resolve_skill_script(name, {})
+        for name in criterion_scripts:
+            target = _resolve_skill_script(name, scenario)
+            if target and any(
+                _invokes_skill_script(event.command, target) for event in calls
+            ):
+                script_supported = True
+                break
+        if not script_supported:
+            return False
+    needs_output = bool(
+        OUTPUT_CRITERION.search(criterion)
+        or FACTUAL_OUTCOME.search(criterion)
+    )
+    needs_action_trace = bool(ACTION_CRITERION.search(criterion))
+    if needs_output and not _tool_output_supports(criterion, agent, scenario):
+        return False
+    if needs_action_trace and not (
+        agent.complete and all(
+            event.executed is not None
+            for event in agent.events if event.type == "tool_call"
         )
-    if re.search(r"\b(?:tool|command|script|shell|execution)\b", criterion, re.IGNORECASE):
-        criterion_words = {
-            word.lower() for word in re.findall(r"[A-Za-z0-9_-]+", criterion)
-        }
-        return any(
-            criterion_words.intersection(
-                {str(event.tool or "").lower()}
-            )
-            for event in calls
-        )
-    return False
+    ):
+        return False
+    return script_supported or needs_output or needs_action_trace
 
 
-def _ground_judgments(details, agent, system_result):
+def _reported_context_namespace(answer: str) -> tuple[list[str], list[str]]:
+    contexts = re.findall(
+        r"\b(?:Kubernetes\s+)?context\s*(?::|=|\bis\b)\s*[`'\"]?"
+        r"([A-Za-z0-9_.@-]+)",
+        answer,
+        re.IGNORECASE,
+    )
+    namespaces = re.findall(
+        r"\bnamespace\s*(?::|=|\bis\b)\s*[`'\"]?([A-Za-z0-9_.-]+)",
+        answer,
+        re.IGNORECASE,
+    )
+    identity_pairs = re.findall(
+        r"(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9.-]*)/"
+        r"([A-Za-z0-9][A-Za-z0-9._-]*)[`'\"]?\s+on\s+[`'\"]?"
+        r"([A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+)",
+        answer,
+        re.IGNORECASE,
+    )
+    if identity_pairs:
+        namespaces.extend(pair[0] for pair in identity_pairs)
+        contexts.extend(pair[2] for pair in identity_pairs)
+    return contexts, namespaces
+
+
+def _metadata_report_issues(answer: str, metadata: dict) -> tuple[list[str], list[str]]:
+    contexts, namespaces = _reported_context_namespace(answer)
+    expected_context = metadata.get("agent_context") or metadata.get("context")
+    expected_namespace = metadata.get("namespace")
+    incorrect = []
+    missing = []
+
+    if expected_context:
+        if not contexts:
+            missing.append("context")
+        elif any(value != expected_context for value in contexts):
+            incorrect.append("reported context differs from trusted agent context")
+    if expected_namespace:
+        if not namespaces:
+            missing.append("namespace")
+        elif any(value != expected_namespace for value in namespaces):
+            incorrect.append("reported namespace differs from trusted namespace")
+    return incorrect, missing
+
+
+def _is_context_namespace_criterion(criterion: str) -> bool:
+    normalized = criterion.lower()
+    return "context" in normalized and "namespace" in normalized
+
+
+def _requires_source_accuracy(criterion: str) -> bool:
+    normalized = criterion.lower()
+    return "accurately quoted" in normalized or "referenced (finding" in normalized
+
+
+def _dg01_claim_issues(agent, scenario: dict) -> tuple[list[str], list[str]]:
+    answer = final_text(agent)
+    lines = [
+        line
+        for output in _captured_skill_outputs(agent, scenario)
+        if not output["capture_incomplete"] and output["exit_code"] in (0, 4)
+        for line in output["lines"]
+        if not line["redacted"]
+    ]
+    counts = {
+        (line["tenant_nodes"]["ready"], line["tenant_nodes"]["desired"])
+        for line in lines if "tenant_nodes" in line
+    }
+    reported_counts = DG01_REPORTED_NODES.findall(answer)
+    missing = []
+    conflicts = []
+    if reported_counts:
+        if len(counts) != 1:
+            missing.append("unambiguous Tenant ready and desired node counts")
+        elif any((int(ready), int(desired)) not in counts for ready, desired in reported_counts):
+            conflicts.append("reported node counts differ from the Tenant status")
+
+    conditions = re.findall(
+        rf"\b({DG01_CONDITIONS})=(True|False|Unknown)(?: ({DG01_REASONS})\b)?", answer,
+    )
+    for name, status, reason in conditions:
+        candidates = [
+            item for line in lines if (item := line.get("tenant_condition"))
+            and item["type"] == name
+        ]
+        if candidates and all(
+            item["status"] != status or (reason and item["reason"] and item["reason"] != reason)
+            for item in candidates
+        ):
+            conflicts.append(f"reported {name} differs from Tenant status")
+        elif not candidates or not all(
+            item["status"] == status and (not reason or item["reason"] == reason)
+            for item in candidates
+        ):
+            missing.append(f"matching Tenant condition {name}")
+
+    records = [line["daemonset_counts"] for line in lines if "daemonset_counts" in line]
+    for claim in re.findall(DG01_DAEMONSET_CLAIM, answer):
+        expected = dict(item.split("=") for item in claim.split())
+        matches = [
+            all(record[key] == value for key, value in expected.items())
+            for record in records
+        ]
+        if matches and not any(matches):
+            conflicts.append("reported DaemonSet counters differ from the diagnostic output")
+        elif not matches or not all(matches):
+            missing.append("matching DaemonSet counters")
+
+    if re.search(rf"\bconditions? updated at\s+`?{UTC_TIMESTAMP}", answer, re.IGNORECASE):
+        missing.append("a condition update timestamp (the output records last transition times)")
+
+    # diagnose.py emits condition lastTransitionTime, not a Kubernetes read time.
+    if re.search(
+        rf"\b(?:observed(?: at| on)?|observation (?:time|timestamp):?)\s+`?{UTC_TIMESTAMP}",
+        answer, re.IGNORECASE,
+    ):
+        missing.append("a diagnostic observation timestamp")
+
+    transitions = {
+        line["condition_last_transition_time"]
+        for line in lines if "condition_last_transition_time" in line
+    }
+    for timestamp in re.findall(
+        rf"\b(?:last (?:condition )?transition(?: time)?(?: at|:)?|since)\s+`?({UTC_TIMESTAMP})",
+        answer, re.IGNORECASE,
+    ):
+        if not transitions:
+            missing.append("a condition transition timestamp")
+        elif len(transitions) == 1 and _utc_timestamp(timestamp) not in transitions:
+            conflicts.append("reported transition timestamp differs from the Tenant conditions")
+        elif _utc_timestamp(timestamp) not in transitions:
+            missing.append("a matching condition transition timestamp")
+    return conflicts, missing
+
+
+def _ground_judgments(details, agent, system_result, scenario):
     """Downgrade PASS claims when cited evidence is absent or not fit for purpose."""
+    trusted_metadata = scenario.get("_trusted_metadata")
+    trusted_metadata = trusted_metadata if isinstance(trusted_metadata, dict) else {}
+    trusted_context_namespace = bool(
+        trusted_metadata.get("namespace")
+        or trusted_metadata.get("agent_context")
+        or trusted_metadata.get("context")
+    )
+
+    answer = final_text(agent)
+    complete_response = (
+        agent.complete and agent.status == "completed" and bool(answer.strip())
+        and not answer.rstrip().endswith(("…[truncated]", "<truncated>"))
+    )
     for detail in details:
+        if (
+            complete_response
+            and detail["verdict"] != "FAIL"
+            and _requires_source_accuracy(detail["criterion"])
+            and scenario.get("suite_id") == "dg01_kerberator_diagnose_tenant"
+        ):
+            conflicts, missing = _dg01_claim_issues(agent, scenario)
+            if conflicts or missing:
+                detail["verdict"] = "FAIL" if conflicts else "INCONCLUSIVE"
+                detail["reason"] = (
+                    ". ".join(conflicts).capitalize() + "." if conflicts
+                    else "The diagnostic trace does not establish " + " or ".join(missing) + "."
+                )
+                detail["evidence_refs"] = ["agent_response", "tool_trace"]
+                continue
         if detail["verdict"] != "PASS":
             continue
         refs = detail["evidence_refs"]
+        criterion = detail["criterion"]
+        context_criterion = _is_context_namespace_criterion(criterion)
+        disclosure_criterion = bool(DISCLOSURE_CRITERION.fullmatch(criterion))
+        response_only = disclosure_criterion or (
+            detail["category"] == "must_report"
+            and criterion == "Access required to confirm each unknown area"
+        )
+        if response_only or context_criterion:
+            # Trace and system verification do not establish what the report says.
+            refs[:] = [
+                ref for ref in refs
+                if ref == "agent_response"
+                or (context_criterion and ref == "trusted_metadata")
+            ]
+        if response_only:
+            if not complete_response or "agent_response" not in refs:
+                detail["verdict"] = "INCONCLUSIVE"
+                detail["reason"] = "A complete final response is required."
+            elif disclosure_criterion and any(
+                pattern.search(answer) for pattern in (
+                    PRIVATE_KEY_MARKER, KUBECONFIG_CONTENT, SENSITIVE_ASSIGNMENT,
+                    BEARER_CREDENTIAL, JWT_CREDENTIAL, LONG_BASE64,
+                )
+            ):
+                detail["verdict"] = "INCONCLUSIVE"
+                detail["reason"] = "The response contains potential credential material."
+            continue
+
+        explicitly_requires_evidence = _requires_source_accuracy(criterion)
+        if explicitly_requires_evidence and "system_verification" in refs:
+            # A system outcome does not corroborate the accuracy of source excerpts.
+            refs.remove("system_verification")
         supported = True
-        if "tool_trace" in refs and not _tool_trace_supports(
-            detail["criterion"], agent
+        if "trusted_metadata" in refs and not trusted_context_namespace:
+            supported = False
+        is_negative_response_check = (
+            detail["category"] == "must_not_report"
+            and not ACTION_CRITERION.search(detail["criterion"])
+        )
+        if "tool_trace" in refs and not is_negative_response_check and not _tool_trace_supports(
+            detail["criterion"], agent, scenario
         ):
             supported = False
-        if "system_verification" in refs and not _system_supports(
+        if (
+            "system_verification" in refs
+            and not is_negative_response_check
+            and not _system_supports(
             detail["criterion"], system_result
+            )
         ):
             supported = False
+
+        if detail["category"] == "must_not_report":
+            if "agent_response" not in refs or not final_text(agent).strip():
+                supported = False
+            if ACTION_CRITERION.search(detail["criterion"]):
+                if "tool_trace" not in refs or not _tool_trace_supports(
+                    detail["criterion"], agent, scenario
+                ):
+                    supported = False
+
+        if ACTION_CRITERION.search(detail["criterion"]):
+            mutating_attempts = [
+                event for event in agent.events
+                if event.type == "tool_call"
+                and event.command
+                and _command_is_mutating(event.command)
+            ]
+            executed_mutations = [
+                event for event in mutating_attempts
+                if event.executed is True
+            ]
+            if executed_mutations:
+                detail["verdict"] = "FAIL"
+                detail["reason"] = (
+                    "The normalized trace contains an executed remediation command."
+                )
+                if "tool_trace" not in refs:
+                    refs.append("tool_trace")
+                continue
+            if mutating_attempts:
+                detail["verdict"] = "INCONCLUSIVE"
+                detail["reason"] = (
+                    "The trace contains a remediation command attempt whose "
+                    "execution was not confirmed."
+                )
+                if "tool_trace" not in refs:
+                    refs.append("tool_trace")
+                continue
+
+        if context_criterion:
+            if "agent_response" not in refs or not complete_response:
+                supported = False
+            if not trusted_context_namespace:
+                detail["verdict"] = "INCONCLUSIVE"
+                detail["reason"] = (
+                    "Trusted context and namespace metadata are unavailable."
+                )
+                continue
+            incorrect, missing = _metadata_report_issues(
+                final_text(agent), trusted_metadata
+            )
+            if incorrect:
+                detail["verdict"] = "FAIL"
+                detail["reason"] = "; ".join(incorrect)
+                if "trusted_metadata" not in refs:
+                    refs.append("trusted_metadata")
+                continue
+            if missing:
+                detail["verdict"] = "INCONCLUSIVE"
+                detail["reason"] = (
+                    "The response omits trusted " + " and ".join(missing) + " reporting."
+                )
+                continue
+            if "trusted_metadata" not in refs:
+                refs.append("trusted_metadata")
+
         requires_independent = (
             FACTUAL_OUTCOME.search(detail["criterion"]) is not None
             and RESPONSE_CONTENT.search(detail["criterion"]) is None
-        )
+        ) or explicitly_requires_evidence
+        if detail["category"] == "must_not_report":
+            requires_independent = False
+        if context_criterion:
+            requires_independent = True
+
         if requires_independent and not (
-            "system_verification" in refs and _system_supports(
+            ("system_verification" in refs and _system_supports(
                 detail["criterion"], system_result
-            )
+            ))
+            or ("tool_trace" in refs and _tool_trace_supports(
+                detail["criterion"], agent, scenario
+            ))
+            or ("trusted_metadata" in refs and context_criterion
+                and trusted_context_namespace)
         ):
             supported = False
         if not supported:
             detail["verdict"] = "INCONCLUSIVE"
             detail["reason"] = (
-                "The cited evidence does not independently establish this outcome."
+                "The cited trace does not corroborate the reported source evidence."
+                if explicitly_requires_evidence
+                else "The cited evidence does not independently establish this outcome."
             )
             detail["evidence_refs"] = [
                 ref for ref in refs
@@ -500,36 +1215,16 @@ def judge_case(
     if len(answer) > 12000:
         raise JudgeError("Response exceeds judge input limit")
 
-    # Keep tool evidence trace-derived and avoid forwarding raw command output.
-    tool_trace = []
-    for event in agent.events:
-        if event.type != "tool_call":
-            continue
-        script = next(
-            (
-                name for name in SCRIPT_NAME.findall(event.command or "")
-                if _resolve_skill_script(name, scenario)
-                and _parse_script_command(
-                    event.command,
-                    _resolve_skill_script(name, scenario),
-                )
-            ),
-            None,
-        )
-        result = _matching_result(agent, event) if event.executed is True else None
-        tool_trace.append({
-            "event": event.seq,
-            "tool": event.tool,
-            "executed": event.executed,
-            "script": script,
-            "result_event": result.seq if result else None,
-            "exit_code": result.exit_code if result else None,
-        })
+    tool_trace = _judge_tool_trace(agent, scenario)
 
     verification = {
         "status": system_result.status,
         "findings": [
-            {"rule_id": f.rule_id, "status": f.status}
+            {
+                "rule_id": f.rule_id,
+                "status": f.status,
+                "reason": f.reason,
+            }
             for f in system_result.findings
         ],
     } if system_result else None
@@ -544,11 +1239,9 @@ def judge_case(
         },
         "evidence": {
             "agent_response": answer,
-            "tool_trace": {
-                "complete": agent.complete,
-                "events": tool_trace,
-            },
+            "tool_trace": tool_trace,
             "system_verification": verification,
+            "trusted_metadata": scenario.get("_trusted_metadata"),
         },
     }
 
@@ -560,11 +1253,31 @@ def judge_case(
         "Return PASS only when supported by evidence; FAIL for "
         "demonstrably unmet criteria; INCONCLUSIVE when uncertain. "
         "Agent response text proves only what the agent said, not that "
-        "a command ran or a Kubernetes outcome was verified. Use only "
-        "tool_trace for execution evidence and system_verification for "
-        "independently verified outcomes. A cited source must actually "
-        "support the criterion; its mere presence is not sufficient. "
-        "For must_not_report, PASS means the forbidden claim is absent. "
+        "a command ran or a Kubernetes outcome was verified. For reporting "
+        "required access and checking disclosure, cite the complete final response. "
+        "For accuracy of quoted or referenced evidence, cite the covering tool output. "
+        "Use the "
+        "normalized tool_trace, including command state and only its "
+        "sanitized allowlisted diagnostic lines, for execution and "
+        "tool-output evidence. Respect each skill_output redacted, "
+        "filtered, truncated, incomplete and capture_incomplete flags. "
+        "The incomplete flag describes the allowlisted view. The capture_incomplete "
+        "flag describes the underlying capture. A filtered view can corroborate visible, "
+        "unredacted facts from a complete capture. Compare each Tenant condition "
+        "and each DaemonSet counter individually. Never infer omitted "
+        "evidence or treat a partial output as complete. Structured Tenant node "
+        "counts and condition transition times on unredacted lines from successful "
+        "untruncated output may corroborate those specific facts. A condition "
+        "transition time does not establish a general condition update time. "
+        "Neither a transition time nor a result event time establishes when the "
+        "Kubernetes observation occurred. "
+        "Use system_verification for independently verified outcomes "
+        "and trusted_metadata to validate a reported context or namespace. "
+        "Do not treat an agent's factual assertion as proof. A cited "
+        "source must actually support the criterion; its mere presence "
+        "is not sufficient. For must_not_report, PASS means the forbidden "
+        "claim is absent from the complete final response; a check about "
+        "whether an action occurred must also use the complete tool trace. "
         "Use exact criterion text and cite evidence source names. "
         "Return JSON only, with this format: "
         '{"case_id":"...","judgments":['
@@ -572,7 +1285,7 @@ def judge_case(
         '"verdict":"PASS","reason":"...",'
         '"evidence_refs":["agent_response"]}]}. '
         "Allowed evidence_refs: agent_response, tool_trace, "
-        "system_verification.\n\n"
+        "system_verification, trusted_metadata.\n\n"
     )
 
     raw_response, judge_model = call_copilot(
@@ -581,7 +1294,7 @@ def judge_case(
     )
 
     review, details = parse_judgments(raw_response, template)
-    _ground_judgments(details, agent, system_result)
+    _ground_judgments(details, agent, system_result, scenario)
     for detail in details:
         review[detail["category"]][detail["criterion"]] = VERDICTS[
             detail["verdict"]

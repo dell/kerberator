@@ -1,6 +1,6 @@
 ---
 name: kerberator-diagnose-tenant
-description: Check whether a Kerberator Tenant is healthy and, if it is not Ready, narrow down why (DG-01) from status, events, KDC and configuration evidence. Use for any question about a Tenant's health or readiness, whether or not a problem is suspected: "is tenant demo ok", "is tenant demo ready", "health report for tenant demo", "what's wrong with tenant demo", "why is tenant demo not ready", "tenant shows 1/3 nodes", "the daemonset for tenant X is broken", "is the KDC for tenant demo working". Read-only. Do NOT use for listing, finding or describing resources, for Principal/UID-level status (use kerberator-inspect), for why a Principal or UID is failing to authenticate or mint (use kerberator-diagnose-auth-failure), for keytab rotation (use kerberator-rotate-keytab), or to apply fixes.
+description: Check whether a Kerberator Tenant is healthy and, if it is not Ready, narrow down why (DG-01) from status, events, KDC and configuration evidence. Use for any question about a Tenant's health or readiness, whether or not a problem is suspected — "is tenant demo ok", "is tenant demo ready", "health report for tenant demo", "what's wrong with tenant demo", "why is tenant demo not ready", "tenant shows 1/3 nodes", "the daemonset for tenant X is broken", "is the KDC for tenant demo working". Read-only. Do NOT use for listing, finding or describing resources, for Principal/UID-level status (use kerberator-inspect), for why a Principal or UID is failing to authenticate or mint (use kerberator-diagnose-auth-failure), for keytab rotation (use kerberator-rotate-keytab), or to apply fixes.
 ---
 
 # Diagnose a Tenant that is not Ready (DG-01)
@@ -79,7 +79,7 @@ Lead with a one-line verdict naming the cluster, for example:
 
 Then:
 
-1. **Evidence.** A short table with columns *signal | observed value | source*. Quote `FINDING` lines and raw lines, with ages.
+1. **Evidence.** A short table with columns *signal | value | source*. Quote `FINDING` lines and raw lines. Attribute each time or age to its source. When citing a Tenant condition timestamp, preserve the diagnostic output’s `last condition transition` label or write that the condition “last transitioned at” that time (`lastTransitionTime`). Never use “observed at” or “updated at” for this field. Diagnostic collection start comes from the script’s local clock. The per-node `OBSERVED` age from `kubectl krb describe tenant` refers to that node’s recorded `lastObserved`. Use a Kubernetes observation time only when the source explicitly supplies it for that signal. Leave unavailable times unknown and never infer a snapshot observation time from a transition, a local clock, or a tool event.
 2. **Why this is the cause.** One or two sentences linking the evidence to the effect. Mention the `Ready=True` trap when it applies.
 3. **Also found.** Other `cause`/`warn` findings, each marked as either a consequence of PRIMARY or independent.
 4. **Ruled out.** A compact list from `CHECKED-OK`, so the user can see what was eliminated (the "narrowing").

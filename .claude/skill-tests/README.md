@@ -385,8 +385,14 @@ mutation-enabled evaluations.
 
 ## Test / integration sequence
 
+The skill-discovery metadata test parses every Kerberator skill's YAML
+frontmatter with PyYAML. PyYAML is a required test dependency; YAML validation
+is not skipped when it is unavailable. Install it with
+`python3 -m pip install PyYAML`.
+
 ```bash
 # Offline evaluator tests (should not contact Kubernetes):
+python -m unittest discover -s .claude/skill-tests/tests -p 'test_skill_discovery_metadata.py' -v
 python -m unittest discover -s .claude/skill-tests/tests -p 'test_eval_runner.py' -v
 python -m unittest discover -s .claude/skill-tests/tests -p 'test_contract_hardening.py' -v
 python -m unittest discover -s .claude/skill-tests/tests -p 'test_suite_contracts.py' -v

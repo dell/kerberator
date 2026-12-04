@@ -142,7 +142,7 @@ def _normalize_section(title, lines):
             if line.startswith("deleting since:"):
                 line = "deleting: " + ("false" if line.endswith("-") else "true")
             elif line.startswith("condition:"):
-                line = re.sub(r"\s+\(since [^)]+\)$", "", line)
+                line = re.sub(r"\s+\((?:since |last condition transition: )[^)]+\)$", "", line)
         if role in ("events", "kerberos_events"):
             fields = line.split("\t")
             if len(fields) > 1 and re.fullmatch(r"[0-9]+[smhd]", fields[0]):
@@ -207,6 +207,8 @@ def normalize_health_evidence(output, scenario=None):
     available_roles = set()
     unavailable_roles = set()
     for title, lines in _output_sections(output):
+        if title == "diagnostic timing":
+            continue
         role = _section_role(title)
         normalized_lines = _normalize_section(title, lines)
         denied = any(_ACCESS_DENIAL.search(line) for line in normalized_lines)

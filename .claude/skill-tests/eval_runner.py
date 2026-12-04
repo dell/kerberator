@@ -233,6 +233,7 @@ def _judge_findings(
     template: dict,
     agent: AgentRun | None,
     system: CheckResult | None,
+    trusted_metadata: dict[str, str] | None = None,
 ) -> list[Finding]:
     """Validate a provider-neutral judge response and preserve its metadata."""
     if not isinstance(raw, dict) or raw.get("case_id") != template["case_id"]:
@@ -282,6 +283,13 @@ def _judge_findings(
             elif ref == "system_verification":
                 if system is None:
                     raise EvaluationError("judge cited unavailable system verification")
+            elif ref == "trusted_metadata":
+                if not trusted_metadata or not any(
+                    isinstance(trusted_metadata.get(key), str)
+                    and trusted_metadata[key].strip()
+                    for key in ("agent_context", "namespace")
+                ):
+                    raise EvaluationError("judge cited unavailable trusted metadata")
             else:
                 match = _TRACE_EVENT_REF.fullmatch(ref)
                 event = next((
@@ -349,6 +357,29 @@ def _judge_records(template: dict, findings: list[Finding]) -> list[dict[str, An
     return records
 
 
+def _trusted_judge_metadata(
+    env: dict,
+    setup: dict,
+    request: ExecutionRequest | None,
+) -> dict[str, str]:
+    context = request.agent_context if request is not None else env.get("agent_context")
+    if not context and env.get("mode") == "fixture":
+        context = setup.get("context") or env.get("context")
+    namespace = (
+        request.namespace
+        if request is not None
+        else setup.get("namespace") or env.get("namespace")
+    )
+    return {
+        key: value
+        for key, value in {
+            "agent_context": context,
+            "namespace": namespace,
+        }.items()
+        if isinstance(value, str) and value.strip()
+    }
+
+
 def _run_judge(
     config: EvaluationConfig,
     grade_module: Any,
@@ -357,6 +388,7 @@ def _run_judge(
     system: CheckResult | None,
     judge_grader: Any | None,
     judge_load_error: str | None,
+    trusted_metadata: dict[str, str],
 ) -> tuple[list[Finding], dict[str, Any], bool, str | None]:
     """Run an optional judge, turning all failures into unsupported judgments."""
     supported_suite = config.suite_id in _JUDGE_SUITES
@@ -394,8 +426,10 @@ def _run_judge(
             )
         else:
             try:
+                judge_scenario = dict(scenario)
+                judge_scenario["_trusted_metadata"] = dict(trusted_metadata)
                 raw_result = judge_grader.judge_case(
-                    scenario,
+                    judge_scenario,
                     template,
                     agent,
                     system,
@@ -403,7 +437,13 @@ def _run_judge(
                 )
                 if isinstance(raw_result, dict):
                     raw = raw_result
-                findings = _judge_findings(raw_result, template, agent, system)
+                findings = _judge_findings(
+                    raw_result,
+                    template,
+                    agent,
+                    system,
+                    trusted_metadata=trusted_metadata,
+                )
             except Exception as exc:
                 error = _exception_label(exc)
                 findings = _inconclusive_judge_findings(
@@ -704,6 +744,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                         system,
                         judge_grader,
                         judge_load_error,
+                        _trusted_judge_metadata(env, setup, request),
                     )
                     if judge_error:
                         errors.append({"stage": stage, "type": judge_error})
