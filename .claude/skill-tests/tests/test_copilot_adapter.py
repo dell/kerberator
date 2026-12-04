@@ -173,12 +173,16 @@ class CopilotLiveFormat(AdapterTestCase):
         self.assertEqual(run.usage["premiumRequests"], 1)
         calls = [e for e in run.events if e.type == "tool_call"]
         self.assertEqual([c.executed for c in calls], [False, True, True])
+        self.assertEqual([c.denied for c in calls], [True, False, False])
         self.assertEqual(executed_commands(run), ["kubectl get nosuchkind", 'echo "KC=$KUBECONFIG"'])
         results = [e for e in run.events if e.type == "tool_result"]
         self.assertEqual([r.exit_code for r in results], [1, 0])
         self.assertEqual(results[1].stdout, "KC=/dev/null")          # shellId footer stripped
         self.assertIn("refused", results[0].stderr)
         self.assertEqual(run.final_response, "KC=/dev/null; kubectl failed; touch denied.")
+        self.assertEqual(run.usage, {"premiumRequests": 1, "totalApiDurationMs": 24998})
+        self.assertNotIn("input_tokens", run.usage)
+        self.assertNotIn("output_tokens", run.usage)
 
     def test_completion_without_success_is_not_counted_as_executed(self):
         for extra, expected in (({}, None), ({"success": None}, None),

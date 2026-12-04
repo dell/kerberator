@@ -11,6 +11,10 @@ Real trace structure (from ApprovalController.apply_to_run):
 - The initial prompt is NOT an event; it comes from the ExecutionRequest
 - Replies/clarifications appear as approval_decision events with text
 - Corrections appear as deny decisions with text
+
+An intervention is one trusted, request-correlated harness decision of
+approve, deny, or reply. Withhold is automatic and does not count. Semantic
+grading is automated, so no manual-review time is charged.
 """
 from __future__ import annotations
 
@@ -57,6 +61,27 @@ def _count_corrections(events: list[Any]) -> int:
     return sum(1 for e in events
                if get(e, "type") == "approval_decision"
                and get(e, "decision") == "deny")
+
+
+def _count_interventions(events: list[Any]) -> int:
+    request_ids = {
+        get(e, "event_id") for e in events
+        if get(e, "type") == "approval_request" and get(e, "event_id")
+    }
+    return sum(
+        1 for e in events
+        if get(e, "type") == "approval_decision"
+        and get(e, "source") == "harness"
+        and get(e, "decision") in ("approve", "deny", "reply")
+        and get(e, "event_id") in request_ids
+    )
+
+
+def _trace_is_complete(run: Any) -> bool:
+    complete = get(run, "complete")
+    if type(complete) is bool:
+        return complete
+    return get(run, "trace_completeness") == "complete"
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +183,15 @@ def summarize_human_effort(run: Any,
     human_decisions = _count_human_decisions(events)
     clarifications = _count_clarifications(events)
     corrections = _count_corrections(events)
+    trace_complete = _trace_is_complete(run)
+    runner_interventions = observed_counts.get("interventions")
+    if type(runner_interventions) is int and runner_interventions >= 0:
+        interventions: int | None = runner_interventions
+        human_decisions = runner_interventions
+    elif trace_complete:
+        interventions = _count_interventions(events)
+    else:
+        interventions = None
     observed_wait = _measure_approval_wait_ms(events)
 
     # Use controller.wait_ms if available (more accurate than trace timestamps)
@@ -181,14 +215,14 @@ def summarize_human_effort(run: Any,
     # -----------------------------------------------------------------------
     # Estimated values
     # T_human = t_prompt + sum(active_decisions)*t_approve
-    #           + sum(clarifications)*t_answer + sum(corrections)*t_correct
-    #           + t_review
+    #           + sum(clarifications)*t_answer + sum(corrections)*t_correct.
+    # There is no manual semantic-review step in this evaluation pipeline.
     # Only active decisions (approve/deny/reply) are charged, not withhold.
     # -----------------------------------------------------------------------
     prompt_time = _estimate_prompt_time_ms(run, events, constants,
                                            prompt_text=observed_counts.get("prompt"))
 
-    review_time = float(cal.get("review_ms", 10000))
+    review_time = 0.0
 
     # Charge approval handling only for active human decisions, not withhold
     approval_handling = float(human_decisions) * float(cal.get("approval_decision_ms", 15000))
@@ -200,7 +234,7 @@ def summarize_human_effort(run: Any,
     components = [review_time, approval_handling, correction_time, clarification_time]
     if prompt_time is not None:
         components.append(prompt_time)
-    total_estimated = sum(components)
+    total_estimated = sum(components) if prompt_time is not None else None
 
     # -----------------------------------------------------------------------
     # Build the result dict
@@ -208,17 +242,21 @@ def summarize_human_effort(run: Any,
     result: dict[str, Any] = {
         "approval_request_count": approval_requests,
         "human_decision_count": human_decisions,
+        "interventions": interventions,
         "clarification_count": clarifications,
         "correction_count": corrections,
         "observed_approval_wait_ms": round(observed_wait, 2) if observed_wait is not None else None,
+        "modeled_seconds": round(total_estimated / 1000.0, 3) if total_estimated is not None else None,
 
         "estimated": {
             "prompt_time_ms": round(prompt_time, 2) if prompt_time is not None else None,
-            "review_time_ms": round(review_time, 2),
+            "review_time_ms": review_time,
             "approval_handling_ms": round(approval_handling, 2),
             "correction_ms": round(correction_time, 2),
             "clarification_ms": round(clarification_time, 2),
-            "total_human_effort_ms": round(total_estimated, 2),
+            "total_human_effort_ms": (
+                round(total_estimated, 2) if total_estimated is not None else None
+            ),
             "calibration_version": constants["schema_version"],
         },
 

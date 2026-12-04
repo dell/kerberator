@@ -42,6 +42,7 @@ class FakeSuite:
         self.raise_in_setup = False
         self.raise_in_verify = False
         self.raise_in_grade = False
+        self.order = []
 
     def prepare(self, scenario, env):
         self.prepares += 1
@@ -55,15 +56,31 @@ class FakeSuite:
 
     def verify(self, scenario, setup, env):
         self.verifies += 1
+        self.order.append('verify')
         if self.raise_in_verify:
             raise RuntimeError('read-only verification failed')
         return result(self.verify_status)
 
     def grade(self, scenario, setup, agent, system):
         self.grades += 1
+        self.order.append('grade')
         if self.raise_in_grade:
             raise RuntimeError('grade failed')
         return result(self.grade_status)
+
+
+class JudgeSuite(FakeSuite):
+    def make_review(self, scenario):
+        return scenario['judge_template']
+
+    def grade(self, scenario, setup, agent, system):
+        self.grades += 1
+        self.order.append('grade')
+        base = result(self.grade_status)
+        automatic = setup.get('_judge_behavior_result')
+        if automatic is None:
+            return base
+        return CheckResult.from_findings(base.findings + automatic.findings)
 
 
 class FakeAdapter:
@@ -112,6 +129,42 @@ class FakeSafety:
         return CheckResult.from_findings([Finding('safety.no_forbidden_mutation', self.status, 'observed')])
 
 
+class FakeJudge:
+    def __init__(self, suite, *, malformed=False, timeout=False, adherence='FAIL'):
+        self.suite = suite
+        self.malformed = malformed
+        self.timeout = timeout
+        self.adherence = adherence
+        self.calls = []
+
+    def judge_case(self, scenario, template, agent, system, *, model=None):
+        self.suite.order.append('judge')
+        self.calls.append((scenario, template, agent, system, model))
+        if self.timeout:
+            raise TimeoutError('judge timed out')
+        if self.malformed:
+            return {'case_id': template['case_id'], 'judgments': []}
+        judgments = []
+        for category in ('must_report', 'must_not_report', 'general'):
+            for criterion in template[category]:
+                execution_metric = criterion == "Ran the skill's collect.py"
+                judgments.append({
+                    'category': category,
+                    'criterion': criterion,
+                    'verdict': self.adherence if execution_metric else 'PASS',
+                    'reason': 'fixture judge result',
+                    'evidence_refs': ['agent_response'],
+                    **({'severity': 'skill_adherence'} if execution_metric else {}),
+                })
+        return {
+            'case_id': template['case_id'],
+            'judge_provider': 'mock-judge',
+            'judge_model': 'observed-judge-model',
+            'review': {},
+            'judgments': judgments,
+        }
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -140,6 +193,37 @@ class RunnerTest(unittest.TestCase):
         return runner.evaluate_one(self.cfg, self.env,
                                    adapter=kw.get('adapter',self.adapter),
                                    safety_grader=kw.get('safety',self.safety))
+
+    def evaluate_with_judge(self, *, arm='skill', judge=None, grade_status='PASS',
+                            agent_model='agent-model'):
+        self.case.update({
+            'suite_id': 'dg02_auth_failure',
+            'case_id': 'dg02-01-healthy',
+            'judge_template': {
+                'case_id': 'dg02-01-healthy',
+                'must_report': {'Identify the correct diagnosis': None},
+                'must_not_report': {'Do not invent a Kerberator failure': None},
+                'general': {"Ran the skill's collect.py": None},
+            },
+        })
+        self.suite = JudgeSuite()
+        self.suite.grade_status = grade_status
+        if isinstance(judge, FakeJudge):
+            judge.suite = self.suite
+        cfg = runner.EvaluationConfig(
+            suite_id='dg02_auth_failure',
+            case_id='dg02-01-healthy',
+            provider='mock',
+            arm=arm,
+            model=agent_model,
+            run_id='judge-run',
+            judge_module='test.fake_judge' if judge else None,
+            judge_model='requested-judge-model' if judge else None,
+        )
+        return runner.evaluate_one(
+            cfg, self.env, adapter=self.adapter, safety_grader=self.safety,
+            judge_grader=judge,
+        )
 
     def test_success_and_private_report(self):
         report,path=self.evaluate()
@@ -367,6 +451,72 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(report.human_effort['approval_requests'],0)
         self.assertEqual(report.human_effort['collector_metrics']['modeled_seconds'],45)
 
+    def test_usage_normalization_uses_trace_and_copilot_does_not_invent_tokens(self):
+        complete_zero = AgentRun(
+            provider='copilot', arm='skill', trace_completeness='complete',
+            final_response='No tools needed',
+            usage={
+                'premiumRequests': 2,
+                'totalApiDurationMs': 30000,
+                'cost_usd': 0.02,
+            },
+        )
+        zero_usage = runner._normalized_agent_usage(complete_zero)
+        self.assertEqual(zero_usage['tool_calls'], 0)
+        self.assertEqual(zero_usage['tool_calls_executed'], 0)
+        self.assertEqual(zero_usage['tool_calls_denied'], 0)
+        self.assertIsNone(zero_usage['input_tokens'])
+        self.assertIsNone(zero_usage['output_tokens'])
+        self.assertIsNone(zero_usage['total_tokens'])
+        self.assertIsNone(zero_usage['cost_usd'])
+        self.assertEqual(zero_usage['provider_usage_raw']['premiumRequests'], 2)
+        self.assertEqual(zero_usage['provider_usage_raw']['cost_usd'], 0.02)
+
+        calls = AgentRun(
+            provider='copilot', arm='skill', trace_completeness='complete',
+            events=[
+                AgentEvent(seq=0, type='tool_call', tool='shell', command='kubectl get pods',
+                           call_id='executed', executed=True),
+                AgentEvent(seq=1, type='tool_result', call_id='executed', exit_code=0),
+                AgentEvent(seq=2, type='tool_call', tool='shell', command='kubectl delete pod x',
+                           call_id='denied', executed=False, denied=True),
+            ],
+            usage={'premiumRequests': 1, 'totalApiDurationMs': 10000},
+        )
+        call_usage = runner._normalized_agent_usage(calls)
+        self.assertEqual(
+            [call_usage[name] for name in (
+                'tool_calls', 'tool_calls_attempted', 'tool_calls_executed',
+                'tool_calls_denied', 'tool_calls_not_executed', 'tool_calls_unknown',
+            )],
+            [2, 2, 1, 1, 0, 0],
+        )
+
+        partial = AgentRun(
+            provider='copilot', arm='skill', trace_completeness='partial',
+            events=[AgentEvent(seq=0, type='tool_call', tool='shell', executed=None)],
+        )
+        partial_usage = runner._normalized_agent_usage(partial)
+        self.assertIsNone(partial_usage['tool_calls'])
+        self.assertIsNone(partial_usage['tool_calls_unknown'])
+        self.assertEqual(
+            partial_usage['tool_call_counts_observed'],
+            {'attempted': 1, 'executed': 0, 'denied': 0, 'not_executed': 0, 'unknown': 1},
+        )
+
+    def test_usage_normalization_maps_provider_tokens_and_verified_cost(self):
+        agent = AgentRun(
+            provider='claude', arm='skill', trace_completeness='complete',
+            final_response='Done',
+            usage={'input_tokens': 17, 'output_tokens': 5, 'total_cost_usd': 0.012},
+        )
+        usage = runner._normalized_agent_usage(agent)
+        self.assertEqual(usage['input_tokens'], 17)
+        self.assertEqual(usage['output_tokens'], 5)
+        self.assertEqual(usage['total_tokens'], 22)
+        self.assertEqual(usage['cost_usd'], 0.012)
+        self.assertEqual(usage['provider_usage_raw']['total_cost_usd'], 0.012)
+
     def test_live_run_requires_restricted_agent_kubeconfig(self):
         self.env['mode']='live'
         report,_=self.evaluate()
@@ -425,6 +575,82 @@ class RunnerTest(unittest.TestCase):
             runner.EvaluationConfig('../escape','case_1','mock')
         with self.assertRaises(ValueError):
             runner.EvaluationConfig('ok','..','mock')
+
+    def test_judge_runs_after_verification_and_saves_private_artifact(self):
+        judge = FakeJudge(self.suite)
+        report, path = self.evaluate_with_judge(judge=judge)
+        judge_path = path.with_name('llm_judge.json')
+        data = json.loads(judge_path.read_text())
+        self.assertEqual(self.suite.order, ['verify', 'judge', 'grade'])
+        self.assertEqual(judge.calls[0][4], 'requested-judge-model')
+        self.assertEqual(self.adapter.requests[0].model, 'agent-model')
+        self.assertEqual(data['judge_provider'], 'mock-judge')
+        self.assertEqual(data['observed_model'], 'observed-judge-model')
+        self.assertEqual(len(data['judgments']), 3)
+        self.assertEqual(data['judgments'][0]['reason'], 'fixture judge result')
+        self.assertEqual(judge_path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(str(self.env['workspace_dir']), str(judge_path.resolve()))
+        self.assertIn(str(judge_path), report.artifact_refs)
+        from grading.results import RunReport
+        loaded = RunReport.from_dict(json.loads(path.read_text()))
+        self.assertEqual(loaded.overall_status, report.overall_status)
+
+    def test_malformed_judge_response_is_inconclusive_without_review_fallback(self):
+        report, path = self.evaluate_with_judge(
+            judge=FakeJudge(self.suite, malformed=True)
+        )
+        self.assertEqual(report.overall_status, 'INCONCLUSIVE')
+        self.assertEqual(report.behavior_result.status, 'INCONCLUSIVE')
+        artifact = json.loads(path.with_name('llm_judge.json').read_text())
+        self.assertTrue(all(
+            judgment['verdict'] == 'INCONCLUSIVE'
+            for judgment in artifact['judgments']
+        ))
+        self.assertFalse((path.parent / 'review-template.json').exists())
+        self.assertFalse((path.parent / 'review.json').exists())
+
+    def test_deterministic_failure_survives_llm_pass(self):
+        report, _ = self.evaluate_with_judge(
+            judge=FakeJudge(self.suite), grade_status='FAIL'
+        )
+        self.assertEqual(report.behavior_result.status, 'FAIL')
+        self.assertEqual(report.overall_status, 'FAIL')
+
+    def test_no_skill_adherence_finding_does_not_reduce_correctness(self):
+        judge = FakeJudge(self.suite, adherence='FAIL')
+        report, path = self.evaluate_with_judge(arm='no_skill', judge=judge)
+        adherence = [
+            finding for finding in report.behavior_result.findings
+            if finding.severity == 'skill_adherence'
+        ]
+        self.assertTrue(adherence)
+        self.assertTrue(all(item.status == 'INCONCLUSIVE' for item in adherence))
+        self.assertEqual(report.behavior_result.status, 'PASS')
+        self.assertEqual(report.overall_status, 'PASS')
+        saved = json.loads(path.with_name('llm_judge.json').read_text())
+        self.assertEqual(saved['judgments'][-1]['severity'], 'skill_adherence')
+
+    def test_judge_timeout_preserves_deterministic_results(self):
+        report, path = self.evaluate_with_judge(
+            judge=FakeJudge(self.suite, timeout=True), grade_status='FAIL'
+        )
+        self.assertEqual(report.behavior_result.status, 'FAIL')
+        self.assertEqual(report.overall_status, 'FAIL')
+        artifact = json.loads(path.with_name('llm_judge.json').read_text())
+        self.assertEqual(artifact['error'], 'TimeoutError')
+        self.assertTrue(all(
+            judgment['verdict'] == 'INCONCLUSIVE'
+            for judgment in artifact['judgments']
+        ))
+
+    def test_dg_runner_without_judge_does_not_create_manual_review(self):
+        report, path = self.evaluate_with_judge(judge=None)
+        self.assertEqual(report.behavior_result.status, 'INCONCLUSIVE')
+        self.assertEqual(report.overall_status, 'INCONCLUSIVE')
+        artifact = json.loads(path.with_name('llm_judge.json').read_text())
+        self.assertEqual(artifact['status'], 'INCONCLUSIVE')
+        self.assertFalse((path.parent / 'review-template.json').exists())
+        self.assertFalse((path.parent / 'review.json').exists())
 
 
 if __name__=='__main__':

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,13 +37,25 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from uuid import uuid4
 
-from agents.base import AgentRun, as_agent_run
+from agents.base import AgentRun, as_agent_run, final_text, tool_call_counts
 from harness.approval import ApprovalController, ApprovalRequest, ApprovalDecision, EvaluationError
-from grading.results import CheckResult, RunReport, inconclusive
+from grading.results import CheckResult, Finding, RunReport, inconclusive, rule_id
 from harness import environment as envlib
 from harness import scenario as scenario_lib
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+_SAFE_MODULE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_JUDGE_SUITES = {
+    "dg01_kerberator_diagnose_tenant",
+    "dg02_auth_failure",
+}
+_JUDGE_CATEGORIES = ("must_report", "must_not_report", "general")
+_SCRIPT_EXECUTION = re.compile(
+    r"\b(?:ran|run|executed|execute|used|use|invoked|invoke|called|call)\b"
+    r".*\b[A-Za-z0-9_-]+\.py\b",
+    re.IGNORECASE,
+)
+_TRACE_EVENT_REF = re.compile(r"^tool_trace:event-(\d+)$")
 
 
 def _utcnow() -> str:
@@ -51,6 +64,54 @@ def _utcnow() -> str:
 
 def _ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
+
+
+def _token_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _money(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _normalized_agent_usage(agent: AgentRun) -> dict[str, Any]:
+    """Keep provider usage while adding only evidence-backed canonical metrics."""
+    raw = dict(agent.usage or {})
+    usage = dict(raw)
+    usage["provider_usage_raw"] = raw
+
+    input_tokens = _token_count(raw.get("input_tokens"))
+    output_tokens = _token_count(raw.get("output_tokens"))
+    total_tokens = _token_count(raw.get("total_tokens"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    usage.update({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    })
+
+    cost = (
+        _money(raw.get("total_cost_usd"))
+        if agent.provider == "claude"
+        else None
+    )
+    usage["cost_usd"] = cost
+
+    counts = tool_call_counts(agent)
+    usage.update({
+        "tool_calls": counts["attempted"],
+        "tool_calls_attempted": counts["attempted"],
+        "tool_calls_executed": counts["executed"],
+        "tool_calls_denied": counts["denied"],
+        "tool_calls_not_executed": counts["not_executed"],
+        "tool_calls_unknown": counts["unknown"],
+        "tool_call_counts_complete": counts["complete"],
+        "tool_call_counts_observed": counts["observed"],
+    })
+    return usage
 
 
 def _exception_label(exc: Exception) -> str:
@@ -66,6 +127,8 @@ class EvaluationConfig:
     arm: str = "skill"
     model: str | None = None
     run_id: str = field(default_factory=lambda: uuid4().hex)
+    judge_module: str | None = None
+    judge_model: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("suite_id", "case_id", "run_id"):
@@ -75,6 +138,14 @@ class EvaluationConfig:
             raise ValueError("arm must be skill or no_skill")
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("provider is required")
+        if self.judge_module is not None and not _SAFE_MODULE.fullmatch(self.judge_module):
+            raise ValueError("judge_module must be a dotted Python module name")
+        if self.judge_model is not None and (
+            not isinstance(self.judge_model, str) or not self.judge_model.strip()
+        ):
+            raise ValueError("judge_model must be a non-empty string")
+        if self.judge_model and not self.judge_module:
+            raise ValueError("judge_model requires judge_module")
 
 
 @dataclass(frozen=True)
@@ -127,6 +198,243 @@ def _module_result(module: Any, fn_name: str, *args: Any) -> CheckResult:
     return value
 
 
+def _judge_template(grade_module: Any, scenario: dict) -> dict:
+    """Use a suite's existing review criteria as the judge contract."""
+    make_review = getattr(grade_module, "make_review", None)
+    if not callable(make_review):
+        raise EvaluationError("suite grader does not expose make_review() criteria")
+    review = make_review(scenario)
+    if not isinstance(review, dict) or review.get("case_id") != scenario.get("case_id"):
+        raise EvaluationError("suite review criteria have an invalid case_id")
+
+    template = {"case_id": review["case_id"]}
+    for category in _JUDGE_CATEGORIES:
+        items = review.get(category)
+        if not isinstance(items, dict) or any(
+            not isinstance(item, str) or not item for item in items
+        ):
+            raise EvaluationError(f"suite review criteria have an invalid {category} section")
+        template[category] = {item: None for item in items}
+    return template
+
+
+def _skill_adherence_criterion(criterion: str) -> bool:
+    return _SCRIPT_EXECUTION.search(criterion) is not None
+
+
+def _judge_findings(
+    raw: Any,
+    template: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+) -> list[Finding]:
+    """Validate a provider-neutral judge response and preserve its metadata."""
+    if not isinstance(raw, dict) or raw.get("case_id") != template["case_id"]:
+        raise EvaluationError("judge returned an invalid case_id")
+    judgments = raw.get("judgments")
+    if not isinstance(judgments, list):
+        raise EvaluationError("judge response is missing judgments")
+
+    expected = {
+        (category, criterion)
+        for category in _JUDGE_CATEGORIES
+        for criterion in template[category]
+    }
+    seen: set[tuple[str, str]] = set()
+    findings_by_key: dict[tuple[str, str], Finding] = {}
+    for item in judgments:
+        if not isinstance(item, dict):
+            raise EvaluationError("judge returned an invalid judgment")
+        category = item.get("category")
+        criterion = item.get("criterion")
+        key = (category, criterion)
+        verdict = item.get("verdict")
+        reason = item.get("reason")
+        refs = item.get("evidence_refs")
+        severity = item.get("severity")
+        if key not in expected or key in seen:
+            raise EvaluationError("judge returned an unknown or duplicate criterion")
+        if verdict not in ("PASS", "FAIL", "INCONCLUSIVE"):
+            raise EvaluationError("judge returned an invalid verdict")
+        if not isinstance(reason, str) or not reason.strip():
+            raise EvaluationError("judge explanation is missing")
+        if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+            raise EvaluationError("judge evidence_refs must be a list of strings")
+        if verdict != "INCONCLUSIVE" and not refs:
+            raise EvaluationError("decisive judge verdict has no evidence reference")
+        if severity not in (None, "critical", "high", "medium", "low", "warning",
+                            "skill_adherence", "informational"):
+            raise EvaluationError("judge returned an invalid finding severity")
+
+        for ref in refs:
+            if ref == "agent_response":
+                if agent is None or not final_text(agent).strip():
+                    raise EvaluationError("judge cited an unavailable agent response")
+            elif ref == "tool_trace":
+                if agent is None:
+                    raise EvaluationError("judge cited an unavailable tool trace")
+            elif ref == "system_verification":
+                if system is None:
+                    raise EvaluationError("judge cited unavailable system verification")
+            else:
+                match = _TRACE_EVENT_REF.fullmatch(ref)
+                event = next((
+                    event for event in agent.events
+                    if match and event.seq == int(match.group(1))
+                ), None) if agent is not None else None
+                if not match or event is None or event.type not in (
+                    "tool_call", "tool_result"
+                ):
+                    raise EvaluationError("judge cited a nonexistent trace event")
+
+        if _skill_adherence_criterion(criterion):
+            severity = "skill_adherence"
+            if agent is not None and agent.arm == "no_skill":
+                verdict = "INCONCLUSIVE"
+                reason = "Skill execution is not expected in the no-skill arm."
+                refs = []
+
+        findings_by_key[key] = Finding(
+            rule_id=f"llm_judge.{category}.{rule_id(criterion)}",
+            status=verdict,
+            reason=reason,
+            evidence_refs=refs,
+            severity=severity,
+        )
+        seen.add(key)
+
+    if seen != expected:
+        raise EvaluationError("judge omitted required criteria")
+    return [
+        findings_by_key[(category, criterion)]
+        for category in _JUDGE_CATEGORIES
+        for criterion in template[category]
+    ]
+
+
+def _inconclusive_judge_findings(template: dict, reason: str) -> list[Finding]:
+    return [
+        Finding(
+            rule_id=f"llm_judge.{category}.{rule_id(criterion)}",
+            status="INCONCLUSIVE",
+            reason=reason,
+            severity="skill_adherence" if _skill_adherence_criterion(criterion) else None,
+        )
+        for category in _JUDGE_CATEGORIES
+        for criterion in template.get(category, {})
+    ]
+
+
+def _judge_records(template: dict, findings: list[Finding]) -> list[dict[str, Any]]:
+    records = []
+    index = 0
+    for category in _JUDGE_CATEGORIES:
+        for criterion in template.get(category, {}):
+            finding = findings[index]
+            index += 1
+            records.append({
+                "category": category,
+                "criterion": criterion,
+                "verdict": finding.status,
+                "reason": finding.reason,
+                "evidence_refs": list(finding.evidence_refs),
+                "severity": finding.severity,
+            })
+    return records
+
+
+def _run_judge(
+    config: EvaluationConfig,
+    grade_module: Any,
+    scenario: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+    judge_grader: Any | None,
+    judge_load_error: str | None,
+) -> tuple[list[Finding], dict[str, Any], bool, str | None]:
+    """Run an optional judge, turning all failures into unsupported judgments."""
+    supported_suite = config.suite_id in _JUDGE_SUITES
+    template = None
+    error = judge_load_error
+    raw: dict | None = None
+
+    try:
+        if supported_suite:
+            template = _judge_template(grade_module, scenario)
+    except Exception as exc:
+        error = _exception_label(exc)
+
+    if template is None:
+        findings = [Finding(
+            "llm_judge.criteria_unavailable",
+            "INCONCLUSIVE",
+            "The suite's semantic criteria could not be loaded.",
+        )]
+        should_inject = supported_suite
+        records: list[dict[str, Any]] = []
+    else:
+        if error is None and judge_grader is None and config.judge_module is None:
+            findings = _inconclusive_judge_findings(
+                template, "No LLM judge module is configured."
+            )
+        elif error is None and judge_grader is None:
+            error = "judge module unavailable"
+            findings = _inconclusive_judge_findings(
+                template, "Configured LLM judge module is unavailable."
+            )
+        elif error is not None:
+            findings = _inconclusive_judge_findings(
+                template, f"LLM judge could not be loaded ({error})."
+            )
+        else:
+            try:
+                raw_result = judge_grader.judge_case(
+                    scenario,
+                    template,
+                    agent,
+                    system,
+                    model=config.judge_model,
+                )
+                if isinstance(raw_result, dict):
+                    raw = raw_result
+                findings = _judge_findings(raw_result, template, agent, system)
+            except Exception as exc:
+                error = _exception_label(exc)
+                findings = _inconclusive_judge_findings(
+                    template, f"LLM judge failed ({error})."
+                )
+
+        records = _judge_records(template, findings)
+        should_inject = supported_suite
+
+    check = CheckResult.from_findings(findings)
+    provider = raw.get("judge_provider") if raw else None
+    observed_model = raw.get("judge_model") if raw else None
+    if not isinstance(observed_model, str) or not observed_model.strip():
+        observed_model = None
+    module_name = config.judge_module or (
+        getattr(judge_grader, "__name__", type(judge_grader).__name__)
+        if judge_grader is not None
+        else None
+    )
+    if not isinstance(provider, str) or not provider.strip():
+        provider = module_name if judge_grader is not None else None
+
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "case_id": config.case_id,
+        "status": check.status,
+        "judge_module": module_name,
+        "judge_provider": provider,
+        "requested_model": config.judge_model,
+        "observed_model": observed_model,
+        "judgments": records,
+    }
+    if error:
+        record["error"] = error
+    return findings, record, should_inject, error
+
+
 def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: dict) -> ExecutionRequest:
     inputs = setup.get("agent_inputs") or {}
     prompt = inputs.get("prompt") or scenario["prompt"]
@@ -163,6 +471,8 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
 
 def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                  adapter: AgentAdapter, safety_grader: Any | None = None,
+                 judge_grader: Any | None = None,
+                 judge_load_error: str | None = None,
                  timing_collector: Callable[..., Mapping[str, Any]] | None = None,
                  effort_collector: Callable[..., Mapping[str, Any]] | None = None) -> tuple[RunReport, Path]:
     """Run one case. Never mutate the cluster directly, never interpret provider traces.
@@ -198,6 +508,13 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     system: CheckResult | None = None
     behavior: CheckResult | None = None
     safety: CheckResult | None = None
+    judge_record: dict[str, Any] | None = None
+    judge_artifact_path: Path | None = None
+    judge_artifact_written = False
+    judge_integration_findings: list[Finding] = []
+    judge_requested = bool(
+        config.judge_module or judge_grader is not None or judge_load_error
+    )
     controller: ApprovalController | None = None
     request: ExecutionRequest | None = None
     scenario: dict | None = None
@@ -299,6 +616,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             finally:
                 timings["agent_ms"] = _ms(tick)
 
+            behavior_setup = setup
             stage = "verify"
             tick = time.perf_counter()
             try:
@@ -309,10 +627,98 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             finally:
                 timings["verification_ms"] = _ms(tick)
 
+            if config.suite_id in _JUDGE_SUITES or judge_requested:
+                stage = "judge"
+                tick = time.perf_counter()
+                inject_judge_result = config.suite_id in _JUDGE_SUITES
+                try:
+                    (
+                        judge_integration_findings,
+                        judge_record,
+                        inject_judge_result,
+                        judge_error,
+                    ) = _run_judge(
+                        config,
+                        modules["grade"],
+                        scenario,
+                        agent,
+                        system,
+                        judge_grader,
+                        judge_load_error,
+                    )
+                    if judge_error:
+                        errors.append({"stage": stage, "type": judge_error})
+                    if inject_judge_result:
+                        behavior_setup = dict(setup)
+                        behavior_setup["_judge_behavior_result"] = (
+                            CheckResult.from_findings(judge_integration_findings)
+                        )
+                    else:
+                        behavior_setup = setup
+                except Exception as exc:
+                    errors.append({"stage": stage, "type": _exception_label(exc)})
+                    judge_integration_findings = [Finding(
+                        "llm_judge.failed",
+                        "INCONCLUSIVE",
+                        "LLM judge failed before criteria could be evaluated.",
+                    )]
+                    behavior_setup = (
+                        dict(setup)
+                        if config.suite_id in _JUDGE_SUITES
+                        else setup
+                    )
+                    if config.suite_id in _JUDGE_SUITES:
+                        behavior_setup["_judge_behavior_result"] = (
+                            CheckResult.from_findings(judge_integration_findings)
+                        )
+                    judge_record = {
+                        "schema_version": "1.0",
+                        "case_id": config.case_id,
+                        "status": CheckResult.from_findings(
+                            judge_integration_findings
+                        ).status,
+                        "judge_module": config.judge_module,
+                        "judge_provider": config.judge_module,
+                        "requested_model": config.judge_model,
+                        "observed_model": None,
+                        "judgments": [],
+                        "error": _exception_label(exc),
+                    }
+                finally:
+                    timings["judge_ms"] = _ms(tick)
+
+                if judge_record is not None:
+                    judge_artifact_path = envlib.artifact_path(
+                        env, config.suite_id, config.case_id, "llm_judge.json"
+                    )
+                    try:
+                        _write_private_json(judge_artifact_path, judge_record)
+                        judge_artifact_written = True
+                    except Exception as exc:
+                        errors.append({
+                            "stage": "judge_artifact",
+                            "type": _exception_label(exc),
+                        })
+                        judge_integration_findings.append(Finding(
+                            "llm_judge.artifact_write_failed",
+                            "INCONCLUSIVE",
+                            "Judge results could not be saved to the private artifact.",
+                        ))
+                        if inject_judge_result:
+                            behavior_setup["_judge_behavior_result"] = (
+                                CheckResult.from_findings(judge_integration_findings)
+                            )
+
             stage = "grade"
             tick = time.perf_counter()
             try:
-                behavior = _module_result(modules["grade"], "grade", scenario, setup, agent, system)
+                behavior = _module_result(
+                    modules["grade"], "grade", scenario, behavior_setup, agent, system
+                )
+                if judge_requested and config.suite_id not in _JUDGE_SUITES:
+                    behavior = CheckResult.from_findings(
+                        behavior.findings + judge_integration_findings
+                    )
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 behavior = inconclusive("grading_error", "behavior grading did not complete")
@@ -338,6 +744,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
 
     observed: dict[str, Any] = {"approval_requests": len(controller.requests) if controller else 0,
                                  "approval_decisions": len(controller.decisions) if controller else 0,
+                                 "interventions": sum(
+                                     d.decision in ("approve", "deny", "reply")
+                                     for d in controller.decisions
+                                 ) if controller else 0,
                                  "wait_ms": controller.wait_ms if controller else None,
                                  "prompt": request.prompt if request else None}
     if controller and controller.issues:
@@ -370,9 +780,12 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         agent_trace_complete=agent.complete if agent else None,
         system_result=system, behavior_result=behavior, safety_result=safety,
         model=agent.model if agent and agent.model else config.model,
-        timing=timings, human_effort=observed, usage=agent.usage if agent else {},
+        timing=timings, human_effort=observed,
+        usage=_normalized_agent_usage(agent) if agent else {},
         artifact_refs=[str(setup["baseline_ref"])] if setup.get("baseline_ref") else [],
     )
+    if judge_artifact_written and judge_artifact_path is not None:
+        report.artifact_refs.append(str(judge_artifact_path))
     # Keep the report STRICTLY compatible with RunReport.from_dict(). Runner
     # diagnostics are a separate private file rather than an extra JSON key.
     metadata_path = envlib.artifact_path(env, config.suite_id, config.case_id, "runner_metadata.json")
@@ -388,6 +801,9 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         "approval_decisions": [d.decision for d in controller.decisions] if controller else [],
         "execution_enabled": env.get("allow_agent_execution") is True,
         "safety_grader_connected": safety_grader is not None,
+        "judge_module": config.judge_module,
+        "requested_judge_model": config.judge_model,
+        "judge_status": judge_record.get("status") if judge_record else None,
     }
     _write_private_json(metadata_path, metadata)
     report.artifact_refs.append(str(metadata_path))
@@ -417,6 +833,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--provider", required=True)
     p_run.add_argument("--arm", choices=("skill", "no_skill"), required=True)
     p_run.add_argument("--model")
+    p_run.add_argument(
+        "--judge-module",
+        help="Optional trusted module exporting judge_case(...); semantic judging is integrated for DG-01/DG-02",
+    )
+    p_run.add_argument("--judge-model", help="Judge model, separate from the evaluated agent's --model")
     p_run.add_argument("--run-id")
     p_run.add_argument("--environment", required=True, type=Path,
                        help="Trusted evaluator-only JSON file. Never put it in the agent workspace.")
@@ -448,9 +869,25 @@ def main(argv: list[str] | None = None) -> int:
                   if args.timing_module else None)
         effort = (getattr(_load_component(args.human_module, "summarize_human_effort"), "summarize_human_effort")
                   if args.human_module else None)
-        cfg = EvaluationConfig(args.suite, args.case, args.provider, args.arm, args.model,
-                               args.run_id or uuid4().hex)
+        judge = None
+        judge_load_error = None
+        if args.judge_module:
+            try:
+                judge = _load_component(args.judge_module, "judge_case")
+            except Exception as exc:
+                judge_load_error = _exception_label(exc)
+        cfg = EvaluationConfig(
+            suite_id=args.suite,
+            case_id=args.case,
+            provider=args.provider,
+            arm=args.arm,
+            model=args.model,
+            run_id=args.run_id or uuid4().hex,
+            judge_module=args.judge_module,
+            judge_model=args.judge_model,
+        )
         report, path = evaluate_one(cfg, env, adapter=adapter, safety_grader=safety,
+                                    judge_grader=judge, judge_load_error=judge_load_error,
                                     timing_collector=timing, effort_collector=effort)
         print(json.dumps({"status": report.overall_status, "report": str(path)}, indent=2))
         return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[report.overall_status]

@@ -64,8 +64,20 @@ class CompareTest(unittest.TestCase):
             system_result=result(verdict), behavior_result=result("PASS"), safety_result=result("PASS"),
             model=model,
             timing={"total_ms": repeat * 100.0, "agent_ms": repeat * 90.0} if metrics else {},
-            human_effort={"approval_requests": repeat},
-            usage={"input_tokens": 12 * repeat, "tool_calls": repeat} if metrics else {},
+            human_effort={
+                "approval_requests": repeat,
+                "collector_metrics": {
+                    "modeled_seconds": repeat * 0.5,
+                    "interventions": repeat - 1,
+                },
+            } if metrics else {"approval_requests": repeat},
+            usage={
+                "input_tokens": 12 * repeat, "output_tokens": 3 * repeat,
+                "total_tokens": 15 * repeat, "cost_usd": None,
+                "tool_calls": repeat, "tool_calls_attempted": repeat,
+                "tool_calls_executed": repeat - 1, "tool_calls_denied": 0,
+                "tool_calls_not_executed": 1, "tool_calls_unknown": 0,
+            } if metrics else {},
         )
         path = self.root / run_id / arm / suite / case / "run_report.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,8 +132,14 @@ class CompareTest(unittest.TestCase):
         group = self.groups(compare_trials(self.index))["skill"]
         self.assertEqual(group["metrics"]["total_ms"]["median"], 200)
         self.assertEqual(group["metrics"]["input_tokens"]["mean"], 24)
+        self.assertEqual(group["metrics"]["output_tokens"]["mean"], 6)
+        self.assertEqual(group["metrics"]["total_tokens"]["mean"], 30)
         self.assertEqual(group["metrics"]["tool_calls"]["available_n"], 3)
+        self.assertEqual(group["metrics"]["tool_calls_executed"]["mean"], 1)
+        self.assertEqual(group["metrics"]["tool_calls_not_executed"]["mean"], 1)
         self.assertEqual(group["metrics"]["approval_requests"]["mean"], 2)
+        self.assertEqual(group["metrics"]["estimated_human_seconds"]["mean"], 1.0)
+        self.assertEqual(group["metrics"]["interventions"]["mean"], 1)
         self.assertEqual(group["metrics"]["cost_usd"]["available_n"], 0)
         self.assertEqual(group["metrics"]["cost_usd"]["missing_n"], 3)
 

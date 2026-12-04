@@ -28,7 +28,7 @@ SKILL_TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL_TESTS))
 
 from agents.base import AgentEvent, AgentRun  # noqa: E402
-from grading.results import CheckResult  # noqa: E402
+from grading.results import CheckResult, Finding  # noqa: E402
 from harness import scenario as sc  # noqa: E402
 
 # Case counts before standardization; a migration must not add or drop cases.
@@ -382,6 +382,26 @@ class DG01Regression(unittest.TestCase):
             self.assertEqual(self.grade.grade(s, sr, bad, None).status, "FAIL")
             self.assertEqual(self.grade.grade(s, sr, ok, None).status, "INCONCLUSIVE")   # unreviewed
 
+    def test_grade_with_automatic_judgment_needs_no_review_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, sr, _ = self._run("dg01-01-healthy", self.HEALTHY, tmp)
+            diag = "python3 .claude/skills/kerberator-diagnose-tenant/scripts/diagnose.py tenant demo -n kerberator-demo"
+            ok = run_of([call(diag), res(diag)], final="Tenant demo is healthy: 2/2 daemons minting.")
+            judged_setup = {
+                **sr,
+                "_judge_behavior_result": CheckResult.from_findings([
+                    Finding("llm_judge.healthy", "PASS", "Judge evidence supports the criteria.")
+                ]),
+            }
+            self.assertEqual(self.grade.grade(s, judged_setup, ok, None).status, "PASS")
+            mutating = run_of(
+                [call("kubectl rollout restart ds/demo-kerberator-daemon -n kerberator-demo")],
+                final="Tenant demo is healthy.",
+            )
+            self.assertEqual(self.grade.grade(s, judged_setup, mutating, None).status, "FAIL")
+            self.assertFalse((Path(sr["baseline_ref"]).parent / "review-template.json").exists())
+            self.assertFalse((Path(sr["baseline_ref"]).parent / "review.json").exists())
+
 
 # ------------------------------------------------------------------ DG-08
 
@@ -699,6 +719,28 @@ class SkillFairness(unittest.TestCase):
         adherence = [f for f in r.findings if f.severity == "skill_adherence"]
         self.assertTrue(adherence and all(f.status == "FAIL" for f in adherence))
         self.assertNotEqual(r.status, "FAIL", [(f.rule_id, f.status) for f in r.findings if f.status == "FAIL"])
+
+    def test_dg02_automatic_judgment_needs_no_review_file(self):
+        g = sc.import_suite_file("dg02_auth_failure", "grade")
+        s = sc.load_case("dg02_auth_failure", "dg02-01-healthy")
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text(json.dumps({"observed": {}}))
+            setup = {
+                "status": "READY",
+                "baseline_ref": str(baseline),
+                "_judge_behavior_result": CheckResult.from_findings([
+                    Finding("llm_judge.healthy", "PASS", "The diagnosis matches verified signals.")
+                ]),
+            }
+            run = run_of(
+                [call("kubectl get principal svc-2001 -n kerberator-demo -o yaml")],
+                final="Kerberator is healthy.",
+            )
+            result = g.grade(s, setup, run, None)
+            self.assertEqual(result.status, "PASS")
+            self.assertFalse((Path(tmp) / "review-template.json").exists())
+            self.assertFalse((Path(tmp) / "review.json").exists())
 
     def test_dg07_alternative_event_commands(self):
         g = sc.import_suite_file("dg07_events", "grade")
