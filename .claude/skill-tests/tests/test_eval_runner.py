@@ -43,6 +43,8 @@ class FakeSuite:
         self.raise_in_verify = False
         self.raise_in_grade = False
         self.order = []
+        self.verify_environment = None
+        self.verify_kubeconfig = None
 
     def prepare(self, scenario, env):
         self.prepares += 1
@@ -56,6 +58,8 @@ class FakeSuite:
 
     def verify(self, scenario, setup, env):
         self.verifies += 1
+        self.verify_environment = dict(env)
+        self.verify_kubeconfig = os.environ.get('KUBECONFIG')
         self.order.append('verify')
         if self.raise_in_verify:
             raise RuntimeError('read-only verification failed')
@@ -235,6 +239,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('overall_status',contents)
         self.assertIn('total_ms',contents)
         self.assertIn('input_tokens',contents)
+        self.assertIsNone(self.adapter.requests[0].agent_kubeconfig_path)
 
     def test_metadata_separates_requested_and_observed_model(self):
         cfg=runner.EvaluationConfig('demo_suite','case_1','mock',model='requested-x')
@@ -253,6 +258,75 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(hasattr(self.adapter.requests[0],'expected'))
         self.assertFalse(hasattr(self.adapter.requests[0],'approval_policy'))
         self.assertFalse(hasattr(self.adapter.requests[0],'artifact_dir'))
+
+    def test_trusted_agent_credentials_and_context_are_selected(self):
+        self.case.update(
+            suite_id='dg01_kerberator_diagnose_tenant',
+            case_id='dg01-01-healthy',
+            setup={'fixture': 'healthy_tenant'},
+        )
+        self.cfg = runner.EvaluationConfig(
+            'dg01_kerberator_diagnose_tenant', 'dg01-01-healthy', 'mock',
+            run_id='trusted-agent-context',
+        )
+        self.env.update(
+            mode='live',
+            allow_fixture_mutation=False,
+            kubeconfig_path='/evaluator/admin.kubeconfig',
+            context='evaluator-context',
+            agent_kubeconfig_path='/agent/readonly.kubeconfig',
+            agent_context='agent-readonly-context',
+        )
+        with patch.object(runner.envlib, 'live_agent_preflight', return_value=[]):
+            self.evaluate()
+        request = self.adapter.requests[0]
+        self.assertEqual(request.agent_kubeconfig_path, '/agent/readonly.kubeconfig')
+        self.assertEqual(request.agent_context, 'agent-readonly-context')
+        self.assertEqual(request.context, 'agent-readonly-context')
+        self.assertIn('Use Kubernetes context `agent-readonly-context`', request.prompt)
+        self.assertNotIn('/evaluator/admin.kubeconfig', request.prompt)
+
+    def test_setup_cannot_override_trusted_agent_credentials_or_context(self):
+        for key, value in (
+            ('kubeconfig', '/tmp/untrusted.kubeconfig'),
+            ('agent_kubeconfig', '/tmp/untrusted.kubeconfig'),
+            ('context', 'untrusted-context'),
+            ('agent_context', 'untrusted-context'),
+        ):
+            with self.subTest(key=key):
+                self.cfg = runner.EvaluationConfig(
+                    'demo_suite', 'case_1', 'mock', run_id=f'override-{key}'
+                )
+                self.suite.verifies = 0
+                original = self.suite.prepare
+
+                def with_override(scenario, env, key=key, value=value):
+                    setup = original(scenario, env)
+                    setup['agent_inputs'] = {key: value}
+                    return setup
+
+                self.suite.prepare = with_override
+                report, _ = self.evaluate()
+                self.assertEqual(self.adapter.called, 0)
+                self.assertEqual(self.suite.verifies, 1)
+                self.assertEqual(report.overall_status, 'INCONCLUSIVE')
+                self.suite.prepare = original
+
+    def test_verifier_keeps_independent_evaluator_credentials(self):
+        self.env.update(
+            kubeconfig_path='/evaluator/admin.kubeconfig',
+            context='evaluator-context',
+            agent_kubeconfig_path='/agent/readonly.kubeconfig',
+            agent_context='agent-readonly-context',
+        )
+        self.evaluate()
+        request = self.adapter.requests[0]
+        self.assertEqual(request.agent_kubeconfig_path, '/agent/readonly.kubeconfig')
+        self.assertEqual(request.agent_context, 'agent-readonly-context')
+        self.assertEqual(self.suite.verify_environment['kubeconfig_path'],
+                         '/evaluator/admin.kubeconfig')
+        self.assertEqual(self.suite.verify_environment['context'], 'evaluator-context')
+        self.assertEqual(self.suite.verify_kubeconfig, '/evaluator/admin.kubeconfig')
 
     def test_no_skill_rejected_without_adapter_isolation(self):
         cfg=runner.EvaluationConfig('demo_suite','case_1','mock',arm='no_skill')
@@ -521,9 +595,29 @@ class RunnerTest(unittest.TestCase):
         self.env['mode']='live'
         report,_=self.evaluate()
         self.assertEqual(self.adapter.called,0)
-        self.assertEqual(report.agent_status,'error')
-        self.assertEqual(self.suite.verifies,1)
+        self.assertIsNone(report.agent_status)
+        self.assertEqual(self.suite.verifies,0)
         self.assertEqual(report.overall_status,'INCONCLUSIVE')
+
+    def test_live_preflight_blocks_before_suite_setup(self):
+        self.case.update(
+            suite_id='dg01_kerberator_diagnose_tenant',
+            case_id='dg01-01-healthy',
+            setup={'fixture': 'healthy_tenant'},
+        )
+        self.cfg = runner.EvaluationConfig(
+            'dg01_kerberator_diagnose_tenant', 'dg01-01-healthy', 'mock',
+            run_id='live-preflight-blocked',
+        )
+        self.env.update(mode='live', allow_fixture_mutation=False)
+        with patch.object(
+            runner.envlib, 'live_agent_preflight', return_value=['RBAC check denied']
+        ) as preflight:
+            report, _ = self.evaluate()
+        preflight.assert_called_once()
+        self.assertEqual(self.suite.prepares, 0)
+        self.assertEqual(self.adapter.called, 0)
+        self.assertEqual(report.overall_status, 'INCONCLUSIVE')
 
     def test_adapter_timeout_is_reported(self):
         self.adapter.raise_in_run=True

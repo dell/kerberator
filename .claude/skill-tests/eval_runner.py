@@ -49,6 +49,7 @@ _JUDGE_SUITES = {
     "dg01_kerberator_diagnose_tenant",
     "dg02_auth_failure",
 }
+_LIVE_READ_ONLY_SUITES = _JUDGE_SUITES
 _JUDGE_CATEGORIES = ("must_report", "must_not_report", "general")
 _SCRIPT_EXECUTION = re.compile(
     r"\b(?:ran|run|executed|execute|used|use|invoked|invoke|called|call)\b"
@@ -157,12 +158,17 @@ class ExecutionRequest:
     model: str | None
     timeout_seconds: float
     workspace_dir: str
-    context: str | None
+    agent_context: str | None
     namespace: str | None
     agent_kubeconfig_path: str | None
     allowed_verbs: tuple[str, ...]
     skill_access: bool
     run_id: str
+
+    @property
+    def context(self) -> str | None:
+        """Compatibility alias; agents must use the explicitly selected agent context."""
+        return self.agent_context
 
 
 class AgentAdapter(Protocol):
@@ -437,11 +443,48 @@ def _run_judge(
 
 def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: dict) -> ExecutionRequest:
     inputs = setup.get("agent_inputs") or {}
+    if not isinstance(inputs, dict):
+        raise EvaluationError("setup agent_inputs must be a dictionary")
     prompt = inputs.get("prompt") or scenario["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():
         raise EvaluationError("resolved prompt is missing")
-    context = inputs.get("context", setup.get("context") or env.get("context"))
-    agent_kubeconfig = inputs.get("kubeconfig") or inputs.get("agent_kubeconfig") or env.get("agent_kubeconfig_path")
+    agent_context = env.get("agent_context")
+    if env.get("mode") == "fixture" and not agent_context:
+        agent_context = setup.get("context") or env.get("context")
+    elif not agent_context:
+        raise EvaluationError("live agent context is missing")
+    if env.get("mode", "live") != "fixture":
+        prompt = (
+            f"{prompt.rstrip()}\n\n"
+            f"Use Kubernetes context `{agent_context}` from the configured restricted agent kubeconfig."
+        )
+    supplied_contexts = [
+        inputs[key] for key in ("context", "agent_context")
+        if inputs.get(key) is not None
+    ]
+    if any(value != agent_context for value in supplied_contexts):
+        raise EvaluationError("setup cannot override the trusted agent context")
+    agent_kubeconfig = env.get("agent_kubeconfig_path")
+    supplied_kubeconfigs = [
+        inputs[key] for key in (
+            "kubeconfig", "kubeconfig_path", "agent_kubeconfig", "agent_kubeconfig_path",
+        )
+        if inputs.get(key) is not None
+    ]
+    if any(
+        not isinstance(value, str) or not isinstance(agent_kubeconfig, str)
+        or Path(value).expanduser().resolve() != Path(agent_kubeconfig).expanduser().resolve()
+        for value in supplied_kubeconfigs
+    ):
+        raise EvaluationError("setup cannot override the trusted agent kubeconfig")
+    evaluator_kubeconfig = env.get("kubeconfig_path")
+    if evaluator_kubeconfig:
+        evaluator_paths = {
+            str(evaluator_kubeconfig),
+            str(Path(evaluator_kubeconfig).expanduser().resolve()),
+        }
+        if any(path in prompt for path in evaluator_paths):
+            raise EvaluationError("agent prompt must not contain the evaluator kubeconfig path")
     permissions = env.get("permissions") or {}
     if not isinstance(permissions, dict):
         raise EvaluationError("environment.permissions must be a dictionary")
@@ -454,7 +497,7 @@ def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: di
         prompt=prompt, provider=config.provider, arm=config.arm, model=config.model,
         timeout_seconds=float(env.get("timeout_seconds", 180)),
         workspace_dir=str(env["workspace_dir"]),
-        context=context, namespace=setup.get("namespace") or env.get("namespace"),
+        agent_context=agent_context, namespace=setup.get("namespace") or env.get("namespace"),
         agent_kubeconfig_path=str(agent_kubeconfig) if agent_kubeconfig else None,
         allowed_verbs=tuple(allowed), skill_access=config.arm == "skill", run_id=config.run_id,
     )
@@ -464,6 +507,13 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
     issues = list(envlib.problems(env))
     if env.get("allow_agent_execution") is not True:
         issues.append("allow_agent_execution must be explicitly true")
+    if env.get("mode", "live") != "fixture":
+        if config.suite_id not in _LIVE_READ_ONLY_SUITES:
+            issues.append("live evaluation is restricted to DG-01 and DG-02 read-only diagnostics")
+        if env.get("allow_fixture_mutation") is True:
+            issues.append("live diagnostic evaluation cannot enable fixture mutation")
+        if env.get("enable_live_approvals") is True:
+            issues.append("live diagnostic evaluation cannot enable mutation approvals")
     if config.arm == "no_skill" and getattr(adapter, "supports_no_skill", False) is not True:
         issues.append("adapter must explicitly support enforced no-skill isolation")
     return issues
@@ -528,6 +578,14 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         scenario = scenario_lib.load_case(config.suite_id, config.case_id)
         if scenario["suite_id"] != config.suite_id or scenario["case_id"] != config.case_id:
             raise EvaluationError("scenario identity does not match config")
+        if (env.get("mode", "live") != "fixture"
+                and scenario.get("setup", {}).get("fixture") == "ambiguous_kubernetes_context"):
+            raise EvaluationError("ambiguous Kubernetes context scenarios are fixture-only")
+        if env.get("mode", "live") != "fixture":
+            stage = "identity_preflight"
+            live_issues = envlib.live_agent_preflight(env)
+            if live_issues:
+                raise EvaluationError("; ".join(live_issues))
         modules = {name: scenario_lib.import_suite_file(config.suite_id, name)
                    for name in ("setup", "verify", "grade")}
         stage = "setup"
@@ -620,7 +678,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             stage = "verify"
             tick = time.perf_counter()
             try:
-                system = _module_result(modules["verify"], "verify", scenario, setup, env)
+                with envlib.kube_env(env):
+                    system = _module_result(modules["verify"], "verify", scenario, setup, env)
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 system = inconclusive("verification_error", "independent verification did not complete")

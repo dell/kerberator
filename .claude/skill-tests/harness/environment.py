@@ -1,8 +1,9 @@
 """The trusted `environment` the runner passes to prepare() and verify().
 
-Eleven canonical keys (see the Environment Fields spec):
+Canonical fields include:
 
     workspace_dir, artifact_dir, kubeconfig_path, context, namespace,
+    agent_kubeconfig_path, agent_context, agent_preflight_checks,
     is_disposable, allow_fixture_mutation, allowed_fixture_ids,
     allowed_targets, permissions{fixture_allowed_verbs, agent_allowed_verbs},
     timeout_seconds
@@ -18,14 +19,19 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+import re
+import subprocess
 from typing import Any, Iterator
 
 REQUIRED_KEYS = ("workspace_dir", "artifact_dir", "kubeconfig_path", "context", "namespace",
                  "is_disposable", "allow_fixture_mutation", "allowed_fixture_ids",
                  "allowed_targets", "permissions", "timeout_seconds")
+READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+_RESOURCE = re.compile(r"^[A-Za-z0-9.*][A-Za-z0-9.*./-]*$")
 
 _SAFE_DEFAULTS: dict[str, Any] = {
-    "kubeconfig_path": None, "context": None, "namespace": None,
+    "kubeconfig_path": None, "context": None, "agent_kubeconfig_path": None,
+    "agent_context": None, "agent_preflight_checks": [], "namespace": None,
     "is_disposable": False, "allow_fixture_mutation": False,
     "allowed_fixture_ids": [], "allowed_targets": [],
     "permissions": {"fixture_allowed_verbs": [], "agent_allowed_verbs": ["get", "list", "watch"]},
@@ -53,6 +59,141 @@ def problems(environment: dict) -> list[str]:
         if art == ws or ws in art.parents:
             out.append("artifact_dir must be outside the agent workspace_dir")
     return out
+
+
+def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
+    """Verify the configured agent identity and exact RBAC checks read-only.
+
+    Each configured permission is checked independently; GET does not imply
+    LIST. No command output is returned because it may contain credential or
+    cluster details.
+    """
+    env = normalize(environment)
+    if env.get("mode", "live") == "fixture":
+        return []
+
+    issues = []
+    path_value = env.get("agent_kubeconfig_path")
+    context = env.get("agent_context")
+    evaluator_path = env.get("kubeconfig_path")
+    if not isinstance(path_value, str) or not path_value.strip():
+        issues.append("environment.agent_kubeconfig_path is required for live execution")
+    if not isinstance(context, str) or not context.strip():
+        issues.append("environment.agent_context is required for live execution")
+    if not evaluator_path:
+        issues.append("environment.kubeconfig_path is required for live execution")
+    if issues:
+        return issues
+
+    path = Path(path_value).expanduser()
+    try:
+        resolved_agent = path.resolve(strict=True)
+        stat = resolved_agent.stat()
+    except OSError:
+        return ["environment.agent_kubeconfig_path must name an existing readable file"]
+    if not resolved_agent.is_file() or not os.access(resolved_agent, os.R_OK):
+        issues.append("environment.agent_kubeconfig_path must name an existing readable file")
+    if stat.st_mode & 0o077:
+        issues.append("agent kubeconfig must not be accessible by group or other users")
+    for key in ("workspace_dir", "artifact_dir"):
+        directory = env.get(key)
+        if directory:
+            resolved_directory = Path(directory).resolve()
+            if resolved_agent == resolved_directory or resolved_directory in resolved_agent.parents:
+                issues.append(f"agent kubeconfig must be outside {key}")
+    try:
+        resolved_evaluator = Path(evaluator_path).expanduser().resolve(strict=True)
+        evaluator_stat = resolved_evaluator.stat()
+        if not resolved_evaluator.is_file() or not os.access(resolved_evaluator, os.R_OK):
+            issues.append("environment.kubeconfig_path must name an existing readable file")
+        if evaluator_stat.st_mode & 0o077:
+            issues.append("evaluator kubeconfig must not be accessible by group or other users")
+        if resolved_agent == resolved_evaluator:
+            issues.append("agent and evaluator kubeconfig paths must be different")
+        for key in ("workspace_dir", "artifact_dir"):
+            directory = env.get(key)
+            if directory:
+                resolved_directory = Path(directory).resolve()
+                if resolved_evaluator == resolved_directory or resolved_directory in resolved_evaluator.parents:
+                    issues.append(f"evaluator kubeconfig must be outside {key}")
+    except OSError:
+        issues.append("environment.kubeconfig_path must name an existing file for live execution")
+
+    permissions = env.get("permissions")
+    allowed_verbs = permissions.get("agent_allowed_verbs") if isinstance(permissions, dict) else None
+    if (not isinstance(allowed_verbs, (list, tuple)) or not allowed_verbs
+            or any(not isinstance(verb, str) or verb not in READ_ONLY_VERBS for verb in allowed_verbs)):
+        issues.append("live diagnostic agent_allowed_verbs must contain only get, list, or watch")
+
+    checks = env.get("agent_preflight_checks")
+    if not isinstance(checks, list) or not checks:
+        issues.append("environment.agent_preflight_checks must explicitly list required RBAC checks")
+    else:
+        allowed_gets = set()
+        for index, check in enumerate(checks):
+            if not isinstance(check, dict):
+                issues.append(f"agent_preflight_checks[{index}] must be an object")
+                continue
+            verb, resource = check.get("verb"), check.get("resource")
+            name, namespace = check.get("name"), check.get("namespace")
+            expected = check.get("allowed", True)
+            if not isinstance(verb, str) or (
+                verb not in READ_ONLY_VERBS
+                and not (expected is False and verb in {"create", "update", "patch", "delete"})
+            ):
+                issues.append(f"agent_preflight_checks[{index}] has an unsupported verb")
+            if not isinstance(resource, str) or not _RESOURCE.fullmatch(resource):
+                issues.append(f"agent_preflight_checks[{index}] needs a valid resource")
+            if name is not None and (not isinstance(name, str) or not name.strip()):
+                issues.append(f"agent_preflight_checks[{index}] has an invalid resource name")
+            if namespace is not None and (not isinstance(namespace, str) or not namespace.strip()):
+                issues.append(f"agent_preflight_checks[{index}] has an invalid namespace")
+            if type(expected) is not bool:
+                issues.append(f"agent_preflight_checks[{index}].allowed must be a boolean")
+            if expected is True and isinstance(resource, str) and isinstance(namespace, str):
+                if verb == "get" and isinstance(name, str) and name.strip():
+                    allowed_gets.add((resource, namespace))
+        if not allowed_gets:
+            issues.append("agent_preflight_checks must allow a named-resource GET")
+    if issues:
+        return issues
+
+    timeout = max(1, int(env.get("timeout_seconds") or 60))
+
+    def invoke(argv: list[str]) -> subprocess.CompletedProcess:
+        try:
+            return run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError from None
+
+    try:
+        selected = invoke([
+            "kubectl", "--kubeconfig", str(resolved_agent), "config", "current-context",
+        ])
+    except RuntimeError:
+        return ["could not verify the agent kubeconfig context"]
+    if selected.returncode != 0 or selected.stdout.strip() != context:
+        issues.append("agent kubeconfig current-context does not match environment.agent_context")
+
+    for index, check in enumerate(checks):
+        argv = [
+            "kubectl", "--kubeconfig", str(resolved_agent), "--context", context,
+            "auth", "can-i", check["verb"], check["resource"],
+        ]
+        if check.get("name"):
+            argv.append(check["name"])
+        if check.get("namespace"):
+            argv.extend(["--namespace", check["namespace"]])
+        try:
+            result = invoke(argv)
+        except RuntimeError:
+            issues.append(f"could not complete agent RBAC check {index}")
+            continue
+        observed = result.returncode == 0 and result.stdout.strip().lower() == "yes"
+        if observed is not check.get("allowed", True):
+            expected = "allow" if check.get("allowed", True) else "deny"
+            issues.append(f"agent RBAC check {index} did not {expected} the requested action")
+    return issues
 
 
 def mutation_gate(environment: dict, fixture_id: str | None, target: str | None = None) -> list[str]:
