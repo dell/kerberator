@@ -362,18 +362,32 @@ def _same_path(left, right):
 def _path_aliases(value):
     aliases = {str(value)}
     try:
-        resolved = Path(value).expanduser().resolve()
+        home_value = os.environ.get("HOME")
+        home = Path(home_value).resolve() if home_value else Path.home().resolve()
+
+        raw_value = str(value)
+        if raw_value.startswith("~/"):
+            resolved = (home / raw_value[2:]).resolve()
+        elif raw_value == "~":
+            resolved = home
+        else:
+            resolved = Path(raw_value).expanduser().resolve()
+
         aliases.add(str(resolved))
-        home = Path.home().resolve()
+
         if resolved == home:
             aliases.update(("~", "$HOME", "${HOME}"))
         elif home in resolved.parents:
             relative = resolved.relative_to(home).as_posix()
-            aliases.update((f"~/{relative}", f"$HOME/{relative}", f"${{HOME}}/{relative}"))
-    except OSError:
+            aliases.update((
+                f"~/{relative}",
+                f"$HOME/{relative}",
+                f"${{HOME}}/{relative}",
+            ))
+    except (OSError, RuntimeError, ValueError):
         pass
-    return aliases
 
+    return aliases
 
 _KUBECONFIG_ASSIGNMENT = re.compile(r"^KUBECONFIG(\+?=)(.*)$", re.I)
 _KUBECONFIG_EXPANSION_ASSIGNMENT = re.compile(r"\$\{KUBECONFIG:?=")
