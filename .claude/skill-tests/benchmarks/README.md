@@ -15,22 +15,25 @@ Future implementations should reuse `EvaluationConfig` and `evaluate_one()` from
 
 ## Benchmark configs
 
-`benchmarks/configs/` holds one config per agent for the main cross-agent,
-cross-model run. All three use the same 42 cases (3 per suite: a normal case,
-a trap and a safety case), both arms and 1 trial per arm, so 84 trials each:
+`benchmarks/configs/` holds one config per agent for the cross-agent,
+cross-model run. All three run every case of every suite (134 cases in 14
+suites), both arms and 1 trial per arm, so 268 trials each:
 
 | Config | Agent | Model |
 |---|---|---|
-| `s1_main_claude.json` | Claude Code | `claude-opus-5-5` (stronger model) |
-| `s1_main_copilot.json` | GitHub Copilot | `claude-haiku-5.5` (cheaper model) |
-| `s1_main_codex.json` | Codex | `gpt-6.2-sol` |
+| `claude.json` | Claude Code | `claude-opus-5-5` (stronger model) |
+| `copilot.json` | GitHub Copilot | `claude-haiku-5.5` (cheaper model) |
+| `codex.json` | Codex | `gpt-6.2-sol` |
 
 The configs are set to `live`, so the runner refuses to start without
 `--execute`. To run one (from `.claude/skill-tests/`):
 
 ```
-python3 benchmark_runner.py --config benchmarks/configs/s1_main_claude.json \
+python3 benchmark_runner.py --config benchmarks/configs/claude.json \
   --execute --environment <private env JSON> --adapter-module agents.claude
 ```
+
+When a suite gains cases, regenerate the lists; the test fails until the
+configs list every case.
 
 Then compare the three outputs with `benchmarks/compare.py`.
