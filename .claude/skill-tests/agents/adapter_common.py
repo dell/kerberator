@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 from agents.base import AgentEvent, AgentRun
 from harness.approval import ApprovalDecision, ApprovalRequest
+from harness.environment import READ_ONLY_VERBS
 
 SKILL_PREFIX = "kerberator-"
 # .claude/skill-tests/agents/adapter_common.py -> .claude/skills
@@ -629,6 +630,14 @@ def execute(provider: str, request: Any,
     """
     if request.provider != provider:
         raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
+    if request.mode != "fixture" and (
+        request.mode != "live"
+        or not request.allowed_verbs
+        or any(verb not in READ_ONLY_VERBS for verb in request.allowed_verbs)
+    ):
+        raise AdapterError(
+            f"{provider} CLI adapter cannot dispatch live mutations through the evaluator"
+        )
     workspace = prepare_workspace(request, skill_dir)
     runner = runner or run_cli
     env = agent_env(request, extra_env)

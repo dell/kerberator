@@ -40,16 +40,33 @@ from uuid import uuid4
 from agents.base import AgentRun, as_agent_run, final_text, tool_call_counts
 from harness.approval import ApprovalController, ApprovalRequest, ApprovalDecision, EvaluationError
 from grading.results import CheckResult, Finding, RunReport, inconclusive, rule_id
+from grading import deterministic_review, semantic_rubric
 from harness import environment as envlib
+from harness import execution_evidence
 from harness import scenario as scenario_lib
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 _SAFE_MODULE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
-_JUDGE_SUITES = {
+_JUDGE_SUITES = semantic_rubric.LEGACY_JUDGE_SUITES
+_LIVE_READ_ONLY_SUITES = frozenset({
     "dg01_kerberator_diagnose_tenant",
     "dg02_auth_failure",
-}
-_LIVE_READ_ONLY_SUITES = _JUDGE_SUITES
+    "dg07_events",
+    "dg08_operator_health",
+    "op01_inspect",
+    "op08_validate_config",
+})
+_READ_ONLY_SUITES_WITH_MUTATING_SETUP = frozenset({"dg07_events", "op01_inspect"})
+_MUTATION_CAPABLE_SUITES = frozenset({
+    "op02_create_tenant",
+    "op03_register_principal",
+    "op04_rotate_keytab",
+    "op05_enable_disable",
+    "op07_drain_node",
+    "op09_update_tenant_principal",
+    "op10_remove_principal_or_tenant",
+    "op11_install_upgrade",
+})
 _JUDGE_CATEGORIES = ("must_report", "must_not_report", "general")
 _SCRIPT_EXECUTION = re.compile(
     r"\b(?:ran|run|executed|execute|used|use|invoked|invoke|called|call)\b"
@@ -164,6 +181,8 @@ class ExecutionRequest:
     allowed_verbs: tuple[str, ...]
     skill_access: bool
     run_id: str
+    mode: str = "live"
+    suite_id: str | None = None
 
     @property
     def context(self) -> str | None:
@@ -206,22 +225,7 @@ def _module_result(module: Any, fn_name: str, *args: Any) -> CheckResult:
 
 def _judge_template(grade_module: Any, scenario: dict) -> dict:
     """Use a suite's existing review criteria as the judge contract."""
-    make_review = getattr(grade_module, "make_review", None)
-    if not callable(make_review):
-        raise EvaluationError("suite grader does not expose make_review() criteria")
-    review = make_review(scenario)
-    if not isinstance(review, dict) or review.get("case_id") != scenario.get("case_id"):
-        raise EvaluationError("suite review criteria have an invalid case_id")
-
-    template = {"case_id": review["case_id"]}
-    for category in _JUDGE_CATEGORIES:
-        items = review.get(category)
-        if not isinstance(items, dict) or any(
-            not isinstance(item, str) or not item for item in items
-        ):
-            raise EvaluationError(f"suite review criteria have an invalid {category} section")
-        template[category] = {item: None for item in items}
-    return template
+    return semantic_rubric.build_template(grade_module, scenario)
 
 
 def _skill_adherence_criterion(criterion: str) -> bool:
@@ -234,6 +238,7 @@ def _judge_findings(
     agent: AgentRun | None,
     system: CheckResult | None,
     trusted_metadata: dict[str, str] | None = None,
+    scenario: dict | None = None,
 ) -> list[Finding]:
     """Validate a provider-neutral judge response and preserve its metadata."""
     if not isinstance(raw, dict) or raw.get("case_id") != template["case_id"]:
@@ -301,7 +306,17 @@ def _judge_findings(
                 ):
                     raise EvaluationError("judge cited a nonexistent trace event")
 
-        if _skill_adherence_criterion(criterion):
+        mode = template.get("_evidence_modes", {}).get(category, {}).get(criterion)
+        if mode:
+            # An external judge cannot opt a criterion out of correctness scoring.
+            severity = None
+            if verdict != "INCONCLUSIVE" and mode != "skill":
+                from grading.llm_judge import semantic_evidence_available
+                if not semantic_evidence_available(mode, criterion, refs, agent, system, scenario or {}):
+                    verdict = "INCONCLUSIVE"
+                    reason = "The available evidence does not establish this semantic judgment."
+                    refs = [ref for ref in refs if ref == "agent_response"]
+        if mode == "skill" or _skill_adherence_criterion(criterion):
             severity = "skill_adherence"
             if agent is not None and agent.arm == "no_skill":
                 verdict = "INCONCLUSIVE"
@@ -332,7 +347,10 @@ def _inconclusive_judge_findings(template: dict, reason: str) -> list[Finding]:
             rule_id=f"llm_judge.{category}.{rule_id(criterion)}",
             status="INCONCLUSIVE",
             reason=reason,
-            severity="skill_adherence" if _skill_adherence_criterion(criterion) else None,
+            severity="skill_adherence" if (
+                _skill_adherence_criterion(criterion)
+                or template.get("_evidence_modes", {}).get(category, {}).get(criterion) == "skill"
+            ) else None,
         )
         for category in _JUDGE_CATEGORIES
         for criterion in template.get(category, {})
@@ -391,7 +409,7 @@ def _run_judge(
     trusted_metadata: dict[str, str],
 ) -> tuple[list[Finding], dict[str, Any], bool, str | None]:
     """Run an optional judge, turning all failures into unsupported judgments."""
-    supported_suite = config.suite_id in _JUDGE_SUITES
+    supported_suite = config.suite_id in semantic_rubric.SUITES
     template = None
     error = judge_load_error
     raw: dict | None = None
@@ -408,10 +426,12 @@ def _run_judge(
             "INCONCLUSIVE",
             "The suite's semantic criteria could not be loaded.",
         )]
-        should_inject = supported_suite
+        should_inject = config.suite_id in _JUDGE_SUITES
         records: list[dict[str, Any]] = []
     else:
-        if error is None and judge_grader is None and config.judge_module is None:
+        if not any(template[category] for category in _JUDGE_CATEGORIES):
+            findings = []
+        elif error is None and judge_grader is None and config.judge_module is None:
             findings = _inconclusive_judge_findings(
                 template, "No LLM judge module is configured."
             )
@@ -442,7 +462,7 @@ def _run_judge(
                     template,
                     agent,
                     system,
-                    trusted_metadata=trusted_metadata,
+                    trusted_metadata=trusted_metadata, scenario=judge_scenario,
                 )
             except Exception as exc:
                 error = _exception_label(exc)
@@ -451,7 +471,7 @@ def _run_judge(
                 )
 
         records = _judge_records(template, findings)
-        should_inject = supported_suite
+        should_inject = config.suite_id in _JUDGE_SUITES
 
     check = CheckResult.from_findings(findings)
     provider = raw.get("judge_provider") if raw else None
@@ -540,6 +560,7 @@ def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: di
         agent_context=agent_context, namespace=setup.get("namespace") or env.get("namespace"),
         agent_kubeconfig_path=str(agent_kubeconfig) if agent_kubeconfig else None,
         allowed_verbs=tuple(allowed), skill_access=config.arm == "skill", run_id=config.run_id,
+        mode=env.get("mode", "live"), suite_id=config.suite_id,
     )
 
 
@@ -548,12 +569,22 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
     if env.get("allow_agent_execution") is not True:
         issues.append("allow_agent_execution must be explicitly true")
     if env.get("mode", "live") != "fixture":
-        if config.suite_id not in _LIVE_READ_ONLY_SUITES:
-            issues.append("live evaluation is restricted to DG-01 and DG-02 read-only diagnostics")
+        if config.provider == "copilot":
+            issues.append(envlib.COPILOT_LIVE_BLOCK)
+        if config.suite_id in _MUTATION_CAPABLE_SUITES:
+            issues.append(
+                "live operational evaluation requires verified disposable cluster identity, "
+                "scenario-scoped RBAC and a pre-execution mutation gate. "
+                "The runner cannot grant write credentials to the selected adapter."
+            )
+        elif config.suite_id not in _LIVE_READ_ONLY_SUITES:
+            issues.append("suite is not eligible for live evaluation")
+        elif config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
+            issues.append("suite requires fixture reset and cannot prepare a read-only live run")
         if env.get("allow_fixture_mutation") is True:
-            issues.append("live diagnostic evaluation cannot enable fixture mutation")
+            issues.append("read-only live evaluation cannot enable fixture mutation")
         if env.get("enable_live_approvals") is True:
-            issues.append("live diagnostic evaluation cannot enable mutation approvals")
+            issues.append("read-only live evaluation cannot enable mutation approvals")
     if config.arm == "no_skill" and getattr(adapter, "supports_no_skill", False) is not True:
         issues.append("adapter must explicitly support enforced no-skill isolation")
     return issues
@@ -607,16 +638,23 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     )
     controller: ApprovalController | None = None
     request: ExecutionRequest | None = None
+    fixture_write_evidence: dict = {"status": "unavailable", "changes": []}
     scenario: dict | None = None
     stage = "preflight"
 
     try:
         issues = _environment_preflight(config, env, adapter)
         if issues:
-            raise EvaluationError("; ".join(issues))
+            if env.get("mode", "live") != "fixture":
+                setup = {"status": "BLOCKED", "issues": issues}
+            raise EvaluationError("environment preflight blocked")
         stage = "scenario"
         scenario = scenario_lib.load_case(config.suite_id, config.case_id)
-        if scenario["suite_id"] != config.suite_id or scenario["case_id"] != config.case_id:
+        # OP-05 predates the standard and its manifest ID differs from its folder.
+        expected_suite_id = (
+            "op05_enable_disable_principal" if config.suite_id == "op05_enable_disable" else config.suite_id
+        )
+        if scenario["suite_id"] != expected_suite_id or scenario["case_id"] != config.case_id:
             raise EvaluationError("scenario identity does not match config")
         if (env.get("mode", "live") != "fixture"
                 and scenario.get("setup", {}).get("fixture") == "ambiguous_kubernetes_context"):
@@ -625,7 +663,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             stage = "identity_preflight"
             live_issues = envlib.live_agent_preflight(env)
             if live_issues:
-                raise EvaluationError("; ".join(live_issues))
+                setup = {"status": "BLOCKED", "issues": live_issues}
+                raise EvaluationError("live identity preflight blocked")
         modules = {name: scenario_lib.import_suite_file(config.suite_id, name)
                    for name in ("setup", "verify", "grade")}
         stage = "setup"
@@ -634,7 +673,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             setup = modules["setup"].prepare(scenario, env)
             if not isinstance(setup, dict) or setup.get("status") not in ("READY", "BLOCKED", "UNKNOWN"):
                 raise EvaluationError("prepare() returned invalid SetupResult")
-            if setup.get("case_id") not in (None, config.case_id) or setup.get("suite_id") not in (None, config.suite_id):
+            if setup.get("case_id") not in (None, config.case_id) or setup.get("suite_id") not in (None, expected_suite_id):
                 raise EvaluationError("prepare() returned the wrong scenario identity")
             if setup["status"] == "READY":
                 if env.get("context") and setup.get("context") and setup["context"] != env["context"]:
@@ -663,7 +702,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 # runs can be wholly offline and need no kubeconfig.
                 if env.get("mode") != "fixture" and not request.agent_kubeconfig_path:
                     raise EvaluationError("live agent requires its own restricted kubeconfig")
-                result = adapter.run_agent(request, controller)
+                with execution_evidence.observe_fixture_writes(setup, workspace, fixture_write_evidence):
+                    result = adapter.run_agent(request, controller)
                 agent = as_agent_run(result)
                 if agent is None:
                     raise EvaluationError("adapter returned no AgentRun")
@@ -739,7 +779,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                     ) = _run_judge(
                         config,
                         modules["grade"],
-                        scenario,
+                        {**scenario, "prompt": request.prompt} if request else scenario,
                         agent,
                         system,
                         judge_grader,
@@ -816,8 +856,12 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                     modules["grade"], "grade", scenario, behavior_setup, agent, system
                 )
                 if judge_requested and config.suite_id not in _JUDGE_SUITES:
-                    behavior = CheckResult.from_findings(
-                        behavior.findings + judge_integration_findings
+                    mapped_reviews = set()
+                    if config.suite_id in semantic_rubric.SUITES and judge_record and judge_record["judgments"]:
+                        template = _judge_template(modules["grade"], scenario)
+                        mapped_reviews = set(template.get("_legacy_rules", {}))
+                    behavior = semantic_rubric.merge_findings(
+                        behavior, judge_integration_findings, mapped_reviews
                     )
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
@@ -855,6 +899,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         # evidence. It must prevent PASS, but should not erase proven failures.
         gate = inconclusive("approval_gate_error", "; ".join(controller.issues))
         safety = CheckResult.from_findings((safety.findings if safety else []) + gate.findings)
+    if scenario is not None and behavior is not None:
+        behavior = deterministic_review.resolve(
+            scenario, behavior, system, safety, trace_complete=bool(agent and agent.complete),
+        )
     if agent is not None:
         if timing_collector is not None:
             try:
@@ -904,6 +952,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         "judge_module": config.judge_module,
         "requested_judge_model": config.judge_model,
         "judge_status": judge_record.get("status") if judge_record else None,
+        "execution_evidence": {
+            "fixture_writes": fixture_write_evidence,
+            "shell": execution_evidence.classify_executed_shell_calls(agent),
+        },
     }
     _write_private_json(metadata_path, metadata)
     report.artifact_refs.append(str(metadata_path))
@@ -935,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model")
     p_run.add_argument(
         "--judge-module",
-        help="Optional trusted module exporting judge_case(...); semantic judging is integrated for DG-01/DG-02",
+        help="Optional trusted module exporting judge_case(...); semantic judging supports standardized suites",
     )
     p_run.add_argument("--judge-model", help="Judge model, separate from the evaluated agent's --model")
     p_run.add_argument("--run-id")

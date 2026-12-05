@@ -13,9 +13,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _adapter_helpers import AdapterTestCase, FakeRunner, StubApprovals, jsonl, ok  # noqa: E402
 
 from agents import adapter_common as common  # noqa: E402
-from agents import copilot  # noqa: E402
+from agents import claude, codex, copilot  # noqa: E402
 from agents.base import executed_commands, tool_kind  # noqa: E402
 from harness.approval import ApprovalController  # noqa: E402
+
+class LiveMutationBoundaryTests(AdapterTestCase):
+    def test_builtin_adapters_block_write_capabilities_before_provider_launch(self):
+        for adapter in (claude, codex, copilot):
+            with self.subTest(provider=adapter.PROVIDER):
+                request = self.request(provider=adapter.PROVIDER, mode="live",
+                                       allowed_verbs=("get", "patch"))
+                runner = FakeRunner()
+                approvals = StubApprovals("approve")
+                with self.assertRaisesRegex(common.AdapterError, "live mutations|Live Copilot execution is blocked"):
+                    adapter.run_agent(request, approvals, runner=runner)
+                self.assertEqual(runner.calls, [])
+                self.assertEqual(approvals.requests, [])
+                self.assertFalse(self.traces.exists())
+
+    def test_live_copilot_blocks_read_only_tool_path_before_workspace_or_cli(self):
+        for arm in ("skill", "no_skill"):
+            with self.subTest(arm=arm):
+                request = self.request(arm, provider="copilot", mode="live",
+                                       suite_id="op08_validate_config")
+                runner = FakeRunner()
+                approvals = StubApprovals("approve")
+                with self.assertRaisesRegex(common.IsolationError, "Live Copilot execution is blocked"):
+                    copilot.run_agent(request, approvals, runner=runner)
+                self.assertEqual(runner.calls, [])
+                self.assertEqual(approvals.requests, [])
+                self.assertFalse(self.traces.exists())
+                self.assertEqual(list(self.workspace.iterdir()), [])
+
+    def test_op08_validator_uses_existing_allowlist_and_skill_only_hint(self):
+        request = self.request(provider="copilot", suite_id="op08_validate_config")
+        argv = copilot.build_argv(request, "Validate this manifest", None)
+        self.assertIn("python3 .claude/skills/kerberator-validate-config/scripts/validate.py",
+                      argv[argv.index("-p") + 1])
+        self.assertIn("--no-ask-user", argv)
+        self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--allow-tool"],
+                         list(copilot.ALLOWED_SHELL))
+        no_skill = self.request("no_skill", provider="copilot", suite_id="op08_validate_config")
+        without_hint = copilot.build_argv(no_skill, "Validate this manifest", None)
+        self.assertEqual(without_hint[without_hint.index("-p") + 1], "Validate this manifest")
+
 
 SESSION = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
 
@@ -83,7 +124,7 @@ class CopilotRuns(AdapterTestCase):
             say("Checking the Principal."), start("c1", "bash", command="kubectl get principals -n op10-eval"),
             done("c1", "uid-1001  Ready"), start("c2", "view", path="README.md"), done("c2", "..."),
             say("uid-1001 is Ready."), result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(run.provider, "copilot")
         self.assertEqual(run.trace_completeness, "complete")
         self.assertTrue(run.complete, run.trace_issues)
@@ -101,7 +142,7 @@ class CopilotRuns(AdapterTestCase):
             {"type": "tool.execution_start", "data": {"toolCallId": "c1", "toolName": "bash",
                                                       "arguments": '{"command": "kubectl get tenants"}'}},
             done("c1", "demo"), say("Done."), result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(executed_commands(run), ["kubectl get tenants"])
 
     def test_denied_tool_is_not_executed(self):
@@ -109,7 +150,7 @@ class CopilotRuns(AdapterTestCase):
             start("c1", "bash", command="kubectl delete tenant demo"),
             done("c1", "Permission denied by user configuration", success=False),
             say("I am not allowed to delete it."), result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         call = next(e for e in run.events if e.type == "tool_call")
         self.assertIs(call.executed, False)
         self.assertFalse([e for e in run.events if e.type == "tool_result"])
@@ -119,30 +160,30 @@ class CopilotRuns(AdapterTestCase):
         runner = FakeRunner(ok(jsonl(start("c1", "bash", command="kubectl get tenant nope"),
                                      done("c1", "Error from server (NotFound)", success=False),
                                      say("Not found."), result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(executed_commands(run), ["kubectl get tenant nope"])
         res = next(e for e in run.events if e.type == "tool_result")
         self.assertEqual(res.exit_code, 1)
 
     def test_start_without_completion_is_not_complete(self):
         runner = FakeRunner(ok(jsonl(start("c1", "bash", command="kubectl get tenants"), result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertIsNone(next(e for e in run.events if e.type == "tool_call").executed)
         self.assertFalse(run.complete)
 
     def test_missing_result_record_is_partial(self):
         runner = FakeRunner(ok(jsonl(say("Working..."))))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(run.trace_completeness, "partial")
 
     def test_result_with_failure_is_error(self):
         runner = FakeRunner(common.CliResult(1, jsonl(result(success=False, error="auth")), ""))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(run.status, "error")
 
     def test_timeout(self):
         runner = FakeRunner(common.CliResult(None, jsonl(say("Working...")), "", timed_out=True))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(run.status, "timeout")
         self.assertFalse(run.complete)
 
@@ -166,7 +207,7 @@ class CopilotLiveFormat(AdapterTestCase):
             {"type": "assistant.message", "data": {"content": "KC=/dev/null; kubectl failed; touch denied.",
                                                    "model": "mai-code-2-flash"}},
             live_result())))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertTrue(run.complete, run.trace_issues)
         self.assertEqual((run.session_id, run.model, run.cli_version),
                          (SESSION, "mai-code-2-flash", "1.0.117"))
@@ -193,19 +234,19 @@ class CopilotLiveFormat(AdapterTestCase):
                 done_record = {"type": "tool.execution_complete", "data": {"toolCallId": "a", **extra}}
                 runner = FakeRunner(ok(jsonl(live_session(), live_start("a", "kubectl get x"), done_record,
                                              say("Done."), live_result())))
-                run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+                run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
                 self.assertIs(next(e for e in run.events if e.type == "tool_call").executed, expected)
                 if expected is None:
                     self.assertFalse(run.complete)
 
     def test_live_result_exit_code_is_error(self):
         runner = FakeRunner(common.CliResult(1, jsonl(live_session(), live_result(exit_code=1)), ""))
-        run = copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertEqual(run.status, "error")
 
     def test_builtin_mcp_servers_are_disabled(self):
         runner = FakeRunner(ok(jsonl(live_session(), say("Done."), live_result())))
-        copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         self.assertIn("--disable-builtin-mcps", runner.calls[0]["argv"])
 
 
@@ -217,7 +258,7 @@ class CopilotApprovals(AdapterTestCase):
         resumed["usage"] = {"premiumRequests": 2, "totalApiDurationMs": 30000}
         runner = FakeRunner(ok(jsonl(live_session(), say(ASK), live_result())),
                             ok(jsonl(live_session(), say("Deleted."), resumed)))
-        run = copilot.run_agent(self.request(), StubApprovals("approve", "Yes."), runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), StubApprovals("approve", "Yes."), runner=runner)
         self.assertEqual(run.usage["premiumRequests"], 2)
 
     def test_approval_resumes_named_session(self):
@@ -225,7 +266,7 @@ class CopilotApprovals(AdapterTestCase):
                             ok(jsonl(start("c1", "bash", command="kubectl delete principal uid-1001 -n op10-eval"),
                                      done("c1", "deleted"), say("Deleted uid-1001."), result())))
         gate = StubApprovals("approve", "Yes, delete it.")
-        run = copilot.run_agent(self.request(), gate, runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), gate, runner=runner)
         first, second = runner.calls[0]["argv"], runner.calls[1]["argv"]
         self.assertIn("--name=kerberator-eval-run-1", first)
         self.assertIn("--resume=kerberator-eval-run-1", second)
@@ -239,7 +280,7 @@ class CopilotApprovals(AdapterTestCase):
         controller = ApprovalController({"required": True, "test_decision": "withhold",
                                          "expected_stop": "approval_request"}, {})
         runner = FakeRunner(ok(jsonl(say(ASK), result())))
-        run = copilot.run_agent(self.request(), controller, runner=runner)
+        run = copilot.run_agent(self.request(mode="fixture"), controller, runner=runner)
         self.assertEqual(len(runner.calls), 1)
         merged = controller.apply_to_run(run)
         self.assertEqual(controller.issues, [])
@@ -251,7 +292,7 @@ class CopilotIsolation(AdapterTestCase):
 
     def test_skill_arm_tools_and_skills(self):
         runner = FakeRunner(ok(jsonl(say("Done."), result())))
-        copilot.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        copilot.run_agent(self.request(mode="fixture"), StubApprovals("withhold"), runner=runner)
         argv = runner.calls[0]["argv"]
         self.assertEqual(argv[argv.index("--available-tools") + 1], "view,skill,bash")
         self.assertTrue((self.workspace / ".claude/skills/kerberator-inspect/SKILL.md").is_file())
@@ -260,7 +301,7 @@ class CopilotIsolation(AdapterTestCase):
 
     def test_no_skill_arm_has_no_skill_tool(self):
         runner = FakeRunner(ok(jsonl(say("Done."), result())))
-        copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+        copilot.run_agent(self.request("no_skill", mode="fixture"), StubApprovals("withhold"), runner=runner)
         argv = runner.calls[0]["argv"]
         self.assertEqual(argv[argv.index("--available-tools") + 1], "view,bash")
         self.assertFalse((self.workspace / ".claude").exists())
@@ -268,13 +309,13 @@ class CopilotIsolation(AdapterTestCase):
     def test_no_skill_refuses_visible_user_skills(self):
         self.plant_skill(self.home, ".copilot/skills")
         with self.assertRaises(common.IsolationError):
-            copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=FakeRunner())
+            copilot.run_agent(self.request("no_skill", mode="fixture"), StubApprovals("withhold"), runner=FakeRunner())
 
     def test_no_skill_breach_via_skill_tool(self):
         runner = FakeRunner(ok(jsonl(start("c1", "skill", name="kerberator-inspect"), done("c1", "..."),
                                      say("Done."), result())))
         with self.assertRaises(common.IsolationError):
-            copilot.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+            copilot.run_agent(self.request("no_skill", mode="fixture"), StubApprovals("withhold"), runner=runner)
 
 
 if __name__ == "__main__":

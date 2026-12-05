@@ -1,6 +1,7 @@
 """Offline tests for the fail-closed, read-only live-agent identity preflight."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from harness.environment import live_agent_preflight  # noqa: E402
+from harness.environment import exclusive_kind_trial, live_agent_preflight, verify_local_kind  # noqa: E402
 
 
 class LiveAgentPreflightTests(unittest.TestCase):
@@ -47,6 +48,69 @@ class LiveAgentPreflightTests(unittest.TestCase):
             verb = argv[argv.index("can-i") + 1]
             stdout = "no\n" if verb == "patch" else "yes\n"
         return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    def test_kind_requires_independent_endpoint_and_ca_match(self):
+        environment = {
+            **self.environment, "context": "kind-team-test",
+            "kind_cluster": "team-test", "is_disposable": True,
+        }
+        for alternate in ({}, {"server": "https://127.0.0.1:6444"},
+                          {"certificate-authority-data": "wrong-ca"},
+                          {"insecure-skip-tls-verify": True}):
+            with self.subTest(alternate=alternate):
+                def read(argv, **kwargs):
+                    if argv[0] == "kind":
+                        self.assertEqual(argv, ["kind", "get", "kubeconfig", "--name", "team-test"])
+                        return subprocess.CompletedProcess(argv, 0, "kind-config", "")
+                    cluster = {
+                        "server": "https://127.0.0.1:6443",
+                        "certificate-authority-data": "test-ca",
+                    }
+                    if "/dev/stdin" in argv:
+                        self.assertEqual(kwargs["input"], "kind-config")
+                    if str(self.agent_kubeconfig) in argv:
+                        cluster.update(alternate)
+                    config = {"clusters": [{"cluster": cluster}]}
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(config), "")
+
+                if alternate:
+                    with self.assertRaises(ValueError):
+                        verify_local_kind(environment, run=read)
+                else:
+                    self.assertRegex(verify_local_kind(environment, run=read), r"^[a-f0-9]{64}$")
+
+    def test_kind_trial_lock_is_exclusive_and_quarantines_after_failure(self):
+        lock_directory = Path(self.tmp.name) / "locks"
+        identity = "a" * 64
+        with self.assertRaisesRegex(RuntimeError, "restore failed"):
+            with exclusive_kind_trial(lock_directory, identity, verify_restored=lambda: True):
+                with self.assertRaisesRegex(ValueError, "holds the Kind trial lock"):
+                    with exclusive_kind_trial(lock_directory, identity, verify_restored=lambda: True):
+                        self.fail("overlapping trial acquired lock")
+                raise RuntimeError("restore failed")
+        with self.assertRaisesRegex(ValueError, "did not complete verified restoration"):
+            with exclusive_kind_trial(lock_directory, identity, verify_restored=lambda: True):
+                self.fail("unrestored cluster was reused")
+        for _ in range(2):
+            with exclusive_kind_trial(lock_directory, "b" * 64, verify_restored=lambda: True):
+                pass
+
+    def test_unverified_restoration_quarantines_an_otherwise_successful_trial(self):
+        directory = Path(self.tmp.name) / "locks"
+        identity = "c" * 64
+
+        def verify():
+            with self.assertRaisesRegex(ValueError, "holds the Kind trial lock"):
+                with exclusive_kind_trial(directory, identity, verify_restored=lambda: True):
+                    self.fail("verification ran outside the trial lock")
+            return False
+
+        with self.assertRaisesRegex(ValueError, "restoration was not independently verified"):
+            with exclusive_kind_trial(directory, identity, verify_restored=verify):
+                pass
+        with self.assertRaisesRegex(ValueError, "did not complete verified restoration"):
+            with exclusive_kind_trial(directory, identity, verify_restored=lambda: True):
+                self.fail("unverified trial released the cluster")
 
     def test_builds_exact_context_and_named_or_collection_rbac_commands(self):
         self.assertEqual(live_agent_preflight(self.environment, run=self.fake_run), [])
@@ -155,6 +219,24 @@ class LiveAgentPreflightTests(unittest.TestCase):
 
         issues = live_agent_preflight(self.environment, run=all_yes)
         self.assertTrue(any("did not deny" in issue for issue in issues))
+
+    def test_failed_query_is_not_a_verified_rbac_denial(self):
+        def unreachable_on_patch(argv, **kwargs):
+            if "patch" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "connection refused")
+            return self.fake_run(argv, **kwargs)
+
+        issues = live_agent_preflight(self.environment, run=unreachable_on_patch)
+        self.assertTrue(any("no definitive authorization result" in issue for issue in issues))
+
+    def test_evaluator_and_agent_cannot_share_a_hard_link(self):
+        agent = Path(self.environment["agent_kubeconfig_path"])
+        hard_link = agent.with_name("same-credential.kubeconfig")
+        hard_link.hardlink_to(agent)
+        self.environment["kubeconfig_path"] = str(hard_link)
+        issues = live_agent_preflight(self.environment, run=self.fake_run)
+        self.assertTrue(any("must be different" in issue for issue in issues))
+        self.assertEqual(self.calls, [])
 
     def test_fails_closed_when_current_context_differs(self):
         def other_context(argv, **kwargs):

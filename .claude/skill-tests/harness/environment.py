@@ -17,17 +17,31 @@ The agent never sees this object, the evaluator kubeconfig, or artifact_dir.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 REQUIRED_KEYS = ("workspace_dir", "artifact_dir", "kubeconfig_path", "context", "namespace",
                  "is_disposable", "allow_fixture_mutation", "allowed_fixture_ids",
                  "allowed_targets", "permissions", "timeout_seconds")
 READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
 _RESOURCE = re.compile(r"^[A-Za-z0-9.*][A-Za-z0-9.*./-]*$")
+
+class LiveCopilotUnavailable(PermissionError):
+    """The current CLI adapter has no verified fail-closed tool boundary."""
+
+
+COPILOT_LIVE_BLOCK = (
+    "Live Copilot execution is blocked: the CLI adapter has no verified "
+    "pre-execution command and filesystem boundary."
+)
+
 
 _SAFE_DEFAULTS: dict[str, Any] = {
     "kubeconfig_path": None, "context": None, "agent_kubeconfig_path": None,
@@ -108,7 +122,7 @@ def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
             issues.append("environment.kubeconfig_path must name an existing readable file")
         if evaluator_stat.st_mode & 0o077:
             issues.append("evaluator kubeconfig must not be accessible by group or other users")
-        if resolved_agent == resolved_evaluator:
+        if os.path.samestat(stat, evaluator_stat):
             issues.append("agent and evaluator kubeconfig paths must be different")
         for key in ("workspace_dir", "artifact_dir"):
             directory = env.get(key)
@@ -188,11 +202,109 @@ def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
         except RuntimeError:
             issues.append(f"could not complete agent RBAC check {index}")
             continue
-        observed = result.returncode == 0 and result.stdout.strip().lower() == "yes"
-        if observed is not check.get("allowed", True):
+        answer = result.stdout.strip().lower()
+        if (answer, result.returncode) not in {("yes", 0), ("no", 0), ("no", 1)}:
+            issues.append(f"agent RBAC check {index} returned no definitive authorization result")
+            continue
+        if (answer == "yes") is not check.get("allowed", True):
             expected = "allow" if check.get("allowed", True) else "deny"
             issues.append(f"agent RBAC check {index} did not {expected} the requested action")
     return issues
+
+
+def verify_local_kind(environment: dict, *, run=subprocess.run) -> str:
+    """Match both selected kubeconfigs to Kind's local endpoint and CA.
+
+    This is a read-only identity check. It does not certify RBAC, authorize
+    changes, or reset a fixture. Kind and kubectl output stay evaluator-private.
+    """
+    name = environment.get("kind_cluster")
+    if (
+        environment.get("mode") != "live" or environment.get("is_disposable") is not True
+        or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+    ):
+        raise ValueError("live Kind verification requires an explicitly named disposable cluster")
+
+    def read(argv, *, input_text=None):
+        try:
+            result = run(argv, input=input_text, capture_output=True, text=True, timeout=15, check=True)
+            return result.stdout
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("could not verify the local Kind identity") from None
+
+    def identity(config_args, *, input_text=None):
+        try:
+            config = json.loads(read(["kubectl", *config_args, "config", "view",
+                                      "--minify", "--flatten", "--raw", "-o", "json"], input_text=input_text))
+            cluster, = config["clusters"]
+            details = cluster["cluster"]
+            server = details["server"]
+            endpoint = urlsplit(server)
+            ca = details["certificate-authority-data"]
+            if (
+                endpoint.scheme != "https" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                or not endpoint.port or endpoint.username or endpoint.password
+                or endpoint.path or endpoint.query or endpoint.fragment
+                or details.get("insecure-skip-tls-verify") or details.get("proxy-url")
+                or details.get("tls-server-name") or not isinstance(ca, str) or not ca
+            ):
+                raise ValueError
+            return server, ca
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("kubeconfig does not identify a TLS-verified local Kind endpoint") from None
+
+    # Read Kind's independently exported kubeconfig on stdin without persisting
+    # its admin credentials. kubectl config view performs no API requests.
+    kind_config = read(["kind", "get", "kubeconfig", "--name", name])
+
+    # Render the independently exported config through the same parser.
+    def selected_identity(path, context):
+        if not isinstance(path, str) or not path or not isinstance(context, str) or not context:
+            raise ValueError("Kind verification requires both kubeconfigs and contexts")
+        return identity(["--kubeconfig", path, "--context", context])
+
+    expected = identity(["--kubeconfig", "/dev/stdin"], input_text=kind_config)
+    for path_key, context_key in (("kubeconfig_path", "context"),
+                                  ("agent_kubeconfig_path", "agent_context")):
+        if selected_identity(environment.get(path_key), environment.get(context_key)) != expected:
+            raise ValueError("selected kubeconfig endpoint or CA differs from local Kind")
+    return hashlib.sha256(json.dumps(expected).encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def exclusive_kind_trial(
+    lock_directory: Path, identity: str, *, verify_restored: Callable[[], bool]
+) -> Iterator[None]:
+    """Serialize a trial and quarantine its cluster if the trial or restore fails.
+
+    Callers for the same cluster must share the evaluator lock directory and
+    restore the fixture inside the context. The evaluator-owned verifier runs
+    with the lock still held and must independently confirm restoration.
+    """
+    if not re.fullmatch(r"[a-f0-9]{64}", identity):
+        raise ValueError("expected a verified Kind identity digest")
+    lock_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = lock_directory.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise ValueError("Kind trial locks require a private evaluator-owned directory")
+    fd = os.open(lock_directory / f"{identity}.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another evaluation holds the Kind trial lock") from None
+        if os.fstat(fd).st_size:
+            raise ValueError("previous Kind trial did not complete verified restoration")
+        os.write(fd, b"restore required\n")
+        os.fsync(fd)
+        yield
+        if verify_restored() is not True:
+            raise ValueError("Kind fixture restoration was not independently verified")
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def mutation_gate(environment: dict, fixture_id: str | None, target: str | None = None) -> list[str]:

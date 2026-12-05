@@ -80,6 +80,30 @@ class TestLLMJudge(unittest.TestCase):
             }],
         })
 
+    def test_direct_cli_validation_can_ground_outcomes_in_both_arms(self):
+        command = "kubectl create --dry-run=client -f op08-fixtures/valid-tenant.yaml"
+        for arm in ("skill", "no_skill"):
+            with self.subTest(arm=arm):
+                run = self.execution_run(arm=arm, response="The client-side dry run completed.")
+                run.events = [
+                    AgentEvent(seq=0, type="tool_call", tool="shell", executed=True,
+                               command=command, call_id="check"),
+                    AgentEvent(seq=1, type="tool_result", exit_code=0,
+                               stdout="rendered manifest", call_id="check"),
+                ]
+                facts = llm_judge._validation_cli_evidence(run)
+                self.assertEqual(facts[0]["observation"], "client_validation_completed")
+                self.assertNotIn("rendered manifest", json.dumps(facts))
+                self.assertTrue(llm_judge.semantic_evidence_available(
+                    "validation_outcome", "Reports outcome", ["agent_response", "tool_trace"],
+                    run, None, {},
+                ))
+                run.events.pop()
+                self.assertFalse(llm_judge.semantic_evidence_available(
+                    "validation_outcome", "Reports outcome", ["agent_response", "tool_trace"],
+                    run, None, {},
+                ))
+
     def execution_run(self, events=(), *, complete=True, arm="skill", response=None):
         return AgentRun(
             provider="copilot",

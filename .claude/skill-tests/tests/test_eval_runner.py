@@ -27,6 +27,9 @@ from grading.results import CheckResult, Finding  # noqa: E402
 import eval_runner as runner  # noqa: E402
 
 
+LOAD_CASE = runner.scenario_lib.load_case
+
+
 def result(status='PASS'):
     return CheckResult.from_findings([Finding('task_check', status, 'tested')])
 
@@ -621,6 +624,68 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(usage['cost_usd'], 0.012)
         self.assertEqual(usage['provider_usage_raw']['total_cost_usd'], 0.012)
 
+    def test_live_copilot_single_run_blocks_before_identity_probe_and_setup(self):
+        self.env.update(mode="live", allow_fixture_mutation=False)
+        self.cfg = runner.EvaluationConfig("op08_validate_config", "op08-valid-tenant", "copilot")
+        with patch.object(runner.envlib, "live_agent_preflight") as preflight:
+            report, path = self.evaluate()
+        self.assertEqual(report.setup_status, "BLOCKED")
+        preflight.assert_not_called()
+        self.assertEqual(self.suite.prepares, 0)
+        self.assertEqual(self.adapter.called, 0)
+        metadata = json.loads(path.with_name("runner_metadata.json").read_text())
+        self.assertTrue(any("Live Copilot execution is blocked" in issue for issue in metadata["setup_issues"]))
+
+    def test_live_read_only_eligibility_is_independent_of_semantic_judge(self):
+        self.env.update(mode="live", allow_fixture_mutation=False)
+        for suite in (
+            "dg01_kerberator_diagnose_tenant", "dg02_auth_failure",
+            "dg08_operator_health", "op08_validate_config",
+        ):
+            with self.subTest(suite=suite):
+                config = runner.EvaluationConfig(suite, "example", "mock")
+                self.assertEqual(runner._environment_preflight(config, self.env, self.adapter), [])
+        self.assertEqual(runner._JUDGE_SUITES, {
+            "dg01_kerberator_diagnose_tenant", "dg02_auth_failure",
+        })
+
+    def test_live_gate_blocks_unsafe_setup_and_operational_execution(self):
+        self.env.update(mode="live", allow_fixture_mutation=True,
+                        enable_live_approvals=True, context="kind-spoofed", is_disposable=True)
+        for suite, reason in (
+            ("op01_inspect", "requires fixture reset"),
+            ("dg07_events", "requires fixture reset"),
+            ("op04_rotate_keytab", "pre-execution mutation gate"),
+            ("op08_validate_config", "cannot enable mutation approvals"),
+        ):
+            with self.subTest(suite=suite):
+                config = runner.EvaluationConfig(suite, "example", "mock")
+                issues = runner._environment_preflight(config, self.env, self.adapter)
+                self.assertIn(reason, " ".join(issues))
+
+    def test_every_standardized_suite_has_a_live_policy(self):
+        suites = {
+            path.name for path in runner.scenario_lib.SUITES_DIR.iterdir()
+            if (path / "evals.json").is_file()
+        }
+        self.assertEqual(suites, runner._LIVE_READ_ONLY_SUITES | runner._MUTATION_CAPABLE_SUITES)
+        self.assertFalse(runner._LIVE_READ_ONLY_SUITES & runner._MUTATION_CAPABLE_SUITES)
+
+    def test_exact_approval_and_spoofed_kind_cannot_start_operational_run(self):
+        self.cfg = runner.EvaluationConfig("op04_rotate_keytab", "op04-happy-path", "mock")
+        self.env.update(
+            mode="live", context="kind-spoofed", is_disposable=True,
+            allow_fixture_mutation=True, enable_live_approvals=True,
+            approved_commands=["kubectl patch principal demo"],
+            approved_scope={"namespace": "kerberator-demo"},
+        )
+        with patch.object(runner.envlib, "live_agent_preflight") as identity:
+            report, _ = self.evaluate()
+        identity.assert_not_called()
+        self.assertEqual(self.suite.prepares, 0)
+        self.assertEqual(self.adapter.called, 0)
+        self.assertEqual(report.setup_status, "BLOCKED")
+
     def test_live_run_requires_restricted_agent_kubeconfig(self):
         self.env['mode']='live'
         report,_=self.evaluate()
@@ -767,6 +832,73 @@ class RunnerTest(unittest.TestCase):
             for judgment in artifact['judgments']
         ))
 
+    def test_extended_judge_requires_evidence_and_preserves_verdicts_in_both_arms(self):
+        rubric = runner.semantic_rubric
+        criterion = "Explains why uppercase is required"
+        factual = "Reports the actual validator status"
+        template = {"case_id": "test", "must_report": {}, "must_not_report": {},
+                    "general": {criterion: None, factual: None},
+                    "_evidence_modes": {"general": {criterion: "response", factual: "grounded"}}}
+        for arm in ("skill", "no_skill"):
+            for verdict in ("PASS", "FAIL", "INCONCLUSIVE"):
+                with self.subTest(arm=arm, verdict=verdict):
+                    agent = AgentRun(provider="mock", arm=arm, status="completed",
+                                     trace_completeness="complete", final_response="A realm is case-sensitive.")
+                    raw = {"case_id": "test", "judgments": [
+                        {"category": "general", "criterion": item, "verdict": verdict,
+                         "reason": "reviewed", "evidence_refs": ["agent_response"]}
+                        for item in template["general"]
+                    ]}
+                    findings = runner._judge_findings(raw, template, agent, None)
+                    self.assertEqual([f.status for f in findings], [verdict, "INCONCLUSIVE"])
+                    self.assertTrue(all(f.severity is None for f in findings))
+                    deterministic = CheckResult.from_findings([
+                        Finding("review.behavior_checks.pending", "INCONCLUSIVE", "pending"),
+                        Finding("safety.command", "FAIL", "forbidden"),
+                    ])
+                    merged = rubric.merge_findings(
+                        deterministic, findings, {"review.behavior_checks.pending"}
+                    )
+                    self.assertEqual(merged.status, "FAIL")
+                    self.assertNotIn("review.behavior_checks.pending", [f.rule_id for f in merged.findings])
+        raw["judgments"].pop()
+        with self.assertRaisesRegex(runner.EvaluationError, "omitted required"):
+            runner._judge_findings(raw, template, agent, None)
+
+    def test_op08_judge_replaces_only_mapped_review_with_one_finding_per_item(self):
+        case_id = "op08-valid-tenant"
+        self.case.update(LOAD_CASE("op08_validate_config", case_id))
+        rubric = runner.semantic_rubric
+        template = rubric.build_template(self.suite, self.case)
+        mapped = set(template["_legacy_rules"])
+
+        def grade(*args):
+            return CheckResult.from_findings([
+                *(Finding(rule, "INCONCLUSIVE", "not yet reviewed") for rule in sorted(mapped)),
+                Finding("legacy_audit.no_mutating_commands", "FAIL", "actual mutation"),
+                Finding("review.behavior_checks.other", "INCONCLUSIVE", "manual review"),
+            ])
+
+        self.suite.grade = grade
+        for timed_out in (False, True):
+            with self.subTest(timed_out=timed_out):
+                config = runner.EvaluationConfig(
+                    "op08_validate_config", case_id, "mock", run_id=f"op08-judge-{timed_out}",
+                    judge_module="test.fake_judge",
+                )
+                report, path = runner.evaluate_one(
+                    config, self.env, adapter=self.adapter, safety_grader=self.safety,
+                    judge_grader=FakeJudge(self.suite, timeout=timed_out),
+                )
+                records = json.loads(path.with_name("llm_judge.json").read_text())["judgments"]
+                self.assertEqual(len(records), sum(len(template[k]) for k in rubric.CATEGORIES))
+                findings = report.behavior_result.findings
+                self.assertFalse(mapped & {f.rule_id for f in findings})
+                self.assertIn("review.behavior_checks.other", {f.rule_id for f in findings})
+                self.assertEqual(report.overall_status, "FAIL")
+                if timed_out:
+                    self.assertTrue(all(row["verdict"] == "INCONCLUSIVE" for row in records))
+
     def test_dg_runner_without_judge_does_not_create_manual_review(self):
         report, path = self.evaluate_with_judge(judge=None)
         self.assertEqual(report.behavior_result.status, 'INCONCLUSIVE')
@@ -775,6 +907,27 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(artifact['status'], 'INCONCLUSIVE')
         self.assertFalse((path.parent / 'review-template.json').exists())
         self.assertFalse((path.parent / 'review.json').exists())
+
+
+
+class SemanticRubricInventoryTest(unittest.TestCase):
+    def test_standardized_semantic_templates_cover_all_suites(self):
+        rubric = runner.semantic_rubric
+        directories = [path for path in runner.scenario_lib.SUITES_DIR.iterdir()
+                       if (path / "evals.json").is_file()]
+        self.assertEqual(len(directories), 14)
+        for path in directories:
+            with self.subTest(suite=path.name):
+                module = runner.scenario_lib.import_suite_file(path, "grade")
+                templates = [
+                    rubric.build_template(module, LOAD_CASE(path, case))
+                    for case in runner.scenario_lib.case_ids(path)
+                ]
+                self.assertTrue(any(t[key] for t in templates for key in rubric.CATEGORIES))
+                for t in templates:
+                    json.dumps(t)
+                    for criterion in t.get("_legacy_rules", {}).values():
+                        self.assertTrue(any(criterion in t[key] for key in rubric.CATEGORIES))
 
 
 if __name__=='__main__':

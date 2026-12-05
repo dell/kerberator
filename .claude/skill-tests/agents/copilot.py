@@ -48,6 +48,7 @@ from typing import Any, Callable
 from agents import adapter_common as common
 from agents.base import AgentRun
 from harness.approval import ApprovalDecision, ApprovalRequest
+from harness.environment import COPILOT_LIVE_BLOCK
 
 PROVIDER = "copilot"
 supports_no_skill = True
@@ -70,6 +71,17 @@ def session_name(request: Any) -> str:
 
 def build_argv(request: Any, prompt: str, resume_session: str | None) -> list[str]:
     tools = "view,skill,bash" if request.skill_access else "view,bash"
+    if (
+        not resume_session and request.skill_access
+        and request.suite_id == "op08_validate_config"
+    ):
+        prompt += (
+            "\n\nFor the OP-08 validator, invoke "
+            "`python3 .claude/skills/kerberator-validate-config/scripts/validate.py "
+            "--from-file <manifest> -n <namespace> --context <context>` "
+            "from the workspace. Use the supplied manifest, namespace and context, "
+            "and inherit the configured agent kubeconfig."
+        )
     argv = [COPILOT_BIN, "-p", prompt, "--output-format", "json", "--no-auto-update",
             "--no-ask-user", "--disable-builtin-mcps",
             "--available-tools", tools, "--deny-tool", "write"]
@@ -232,6 +244,8 @@ def parse(stdout: str) -> common.ParsedPhase:
 
 def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], ApprovalDecision],
               *, runner: common.Runner | None = None) -> AgentRun:
+    if request.mode != "fixture":
+        raise common.IsolationError(COPILOT_LIVE_BLOCK)
     return common.execute(PROVIDER, request, approval_callback,
                           build_argv=build_argv, parse=parse, runner=runner,
                           initial_session=session_name(request), usage_is_cumulative=True)

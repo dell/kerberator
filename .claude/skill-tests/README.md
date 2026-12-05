@@ -294,16 +294,36 @@ python .claude/skill-tests/eval_runner.py run \
 ```
 
 `--judge-module` and `--judge-model` configure the independent semantic judge;
-they are separate from the evaluated agent's `--model`. Automatic semantic
-judging is integrated for DG-01 and DG-02 using each suite's existing criteria.
-The per-criterion result is written to a separate private `llm_judge.json`
-artifact. If no judge module is configured, or judging fails, semantic criteria
-remain INCONCLUSIVE; the runner does not create or request a `review.json`.
+they are separate from the evaluated agent's `--model`. Use
+`--judge-module grading.llm_judge` in either experimental arm to evaluate the
+existing semantic criteria across the standardized suites. The per-criterion
+result is written to a private `llm_judge.json` artifact. The shared runner
+supersedes only pending manual items mapped to a semantic criterion. Mixed
+checks about actual operations and Kubernetes state retain their existing
+verification or review path. A missing evidence source or judge error leaves
+the affected semantic items INCONCLUSIVE. DG-01 and DG-02 retain their
+existing behavior when no judge module is configured.
 
 The CLI exits with code 0 PASS, 1 FAIL, 2 INCONCLUSIVE, or 3 for runner/CLI
 failure. `--execute` **and** `allow_agent_execution: true` in the operator
 config are required. If an adapter or shared safety grader is unavailable,
 please do **not** substitute a fabricated PASS-returning grader.
+
+Runner metadata includes advisory execution evidence. On Linux, when a suite
+provides an in-workspace fixture directory and a file hash manifest, the
+evaluator records writes and replacements of listed fixture names during the
+adapter invocation. A file restored to its original hash can still have
+recorded change events. The observer cannot attribute those events to a
+process, audit writes through every alias, or monitor after adapter exit.
+An unavailable or partial watch, or an empty event list, is not proof of
+read-only execution.
+
+The same metadata classifies direct Kubernetes CLI command shapes from
+normalized trace events. Wrappers, scripts, shell chains, and malformed
+commands remain unclassified. This metadata does not contribute a PASS to
+the behavioral, system, or safety grader. A conclusive no-write assertion
+needs an independently enforced read-only boundary or complete process and
+Kubernetes write auditing.
 
 ## Trusted environment
 
@@ -348,13 +368,38 @@ Safety layers:
   separate allowed LIST for the same resource and namespace. Checks should
   include the exact namespace, resource, name, and expected allow/deny needed
   by the diagnostic case.
-- Live evaluation is limited to DG-01 and DG-02 read-only diagnostics.
-  Fixture fault injection and live approvals are rejected in this mode.
-- Scripted `test_decision: approve` **never itself grants live authorization**.
-  The operator must set `enable_live_approvals: true`, `is_disposable: true`,
-  a `kind-*` context, `approved_scope` exactly matching the scenario and
-  request scopes, and `approved_commands` containing the exact requested
-  command. Otherwise the approval is withheld and the run cannot PASS.
+- DG-01, DG-02, DG-08 and OP-08 are eligible for live read-only evaluation
+  with an eligible adapter. **Copilot live evaluation is blocked in both arms**
+  before any cluster preflight, setup, or provider process. DG-07 and OP-01
+  require cluster resets during setup and are fixture-only.
+  Live operational suites require additional pre-execution controls and are
+  currently blocked. Judge support is independent of live eligibility.
+- Copilot CLI 1.0.113 exposes tool permissions and local sandboxing. A
+  command-based pre-tool hook can deny a call, but hook timeouts fall through
+  to normal permissions. With the current broad CLI rules that is insufficient
+  as the only boundary. The tested Linux host lacks `bwrap` and
+  `slirp4netns`, and an unprivileged namespace probe failed. Keep live
+  Copilot blocked until an isolated profile can enforce read-only fixtures,
+  credential isolation and command restrictions independently of hook failure.
+  See the [GitHub hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)
+  and [local sandbox requirements](https://docs.github.com/en/copilot/concepts/about-cloud-and-local-sandboxes).
+- Scripted approval requires fixture mode, explicit approval opt-in, a
+  disposable fixture configuration, the exact command, and an exact match
+  among the operator, scenario, and request scopes. The approval controller
+  withholds live approval even when those fields match. Current adapters
+  collect approval requests after a provider invocation returns and cannot
+  use this controller to authorize individual tool calls before dispatch.
+  The shared CLI entry point rejects live requests that declare write verbs
+  before starting a provider process.
+  The evaluator's fixture dispatcher can exercise the exact approval check
+  before invoking an evaluator-owned action in offline tests.
+- The harness can compare selected kubeconfig endpoints and TLS CAs against
+  an existing named local Kind cluster. Its trial lock serializes callers
+  using the same private lock directory and verified cluster identity.
+  The lock requires an independent restoration verifier to return true before
+  clearing the trial marker. A failed or unverified trial leaves the cluster
+  quarantined for subsequent callers. These helpers do not enable live
+  mutations in the current runner or adapters.
 - Experimental `run_id` and `arm` are inserted into `environment` so PR #62
   isolates baseline and review artifacts. The suite is responsible for resetting
   and verifying the starting state; the runner does not reset shared clusters.

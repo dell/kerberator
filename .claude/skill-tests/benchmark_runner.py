@@ -320,6 +320,8 @@ def run_benchmark(
         raise ValueError("environment.mode must exactly match benchmark execution_mode")
     if adapter is None or not callable(getattr(adapter, "run_agent", None)):
         raise ValueError("an adapter exporting run_agent() is required")
+    if config.execution_mode == "live" and config.provider == "copilot":
+        raise envlib.LiveCopilotUnavailable(envlib.COPILOT_LIVE_BLOCK)
     if config.execution_mode == "live" and safety_grader is None:
         raise ValueError("live benchmarks require the independent safety grader")
 
@@ -502,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps(result.to_dict(), indent=2))
         return 0 if result.error_count == 0 else 1
+    except envlib.LiveCopilotUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except (OSError, ValueError, PermissionError, TypeError, ImportError, json.JSONDecodeError) as exc:
         print(f"Benchmark configuration/execution error: {type(exc).__name__}", file=sys.stderr)
         return 2

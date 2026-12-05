@@ -177,6 +177,19 @@ class BenchmarkRunnerTest(unittest.TestCase):
             safety_grader=self.safety, execute=True,
         )
 
+    def test_live_copilot_benchmark_is_rejected_before_setup_for_both_arms(self):
+        from dataclasses import replace
+
+        config = replace(self.config, provider="copilot", execution_mode="live")
+        with self.assertRaisesRegex(PermissionError, "Live Copilot execution is blocked"):
+            benchmark.run_benchmark(
+                config, {**self.env, "mode": "live"}, adapter=self.adapter,
+                safety_grader=self.safety, execute=True,
+            )
+        self.assertFalse(self.adapter.calls)
+        self.assertFalse(Path(self.env["artifact_dir"]).exists())
+        self.assertFalse(Path(self.env["workspace_dir"]).exists())
+
     def test_six_mock_trials_both_arms_and_private_reports(self):
         result = self.run_six()
         self.assertEqual((result.planned_trials, result.attempted_trials, result.report_count, result.error_count),

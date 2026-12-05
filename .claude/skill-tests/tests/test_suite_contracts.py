@@ -520,6 +520,28 @@ class OP08Regression(unittest.TestCase):
             fixture.write_text("tampered")
             self.assertEqual(self.verify.verify(s, sr, e).status, "FAIL")
 
+    def test_setup_uses_authorized_live_namespace(self):
+        for case_id, filename in (
+            (self.CID, "valid-tenant.yaml"),
+            ("op08-principal-invalid-uid", "invalid-principal-uid.yaml"),
+        ):
+            with self.subTest(case=case_id), tempfile.TemporaryDirectory() as tmp:
+                scenario = sc.load_case(self.suite, case_id)
+                environment = env(tmp, mode="live", context="kind-x", namespace="kerberator-project")
+                setup = self.setup.prepare(scenario, environment)
+                self.assertEqual(setup["status"], "READY", setup)
+                self.assertEqual(setup["namespace"], environment["namespace"])
+                fixture = Path(environment["workspace_dir"]) / "op08-fixtures" / filename
+                yaml = fixture.read_text()
+                self.assertIn("namespace: kerberator-project", yaml)
+                self.assertNotIn("kerberator-demo", yaml)
+                if case_id == self.CID:
+                    self.assertIn("kdc.kerberator-project.svc.cluster.local", yaml)
+                prompt = setup["agent_inputs"]["prompt"]
+                self.assertIn("kerberator-project", prompt)
+                self.assertNotIn("kerberator-demo", prompt)
+                self.assertEqual(self.verify.verify(scenario, setup, environment).status, "PASS")
+
     def test_grade_review_fixes(self):
         s = sc.load_case(self.suite, self.CID)
         v = self.VALIDATE.format(d="/w/op08-fixtures")
