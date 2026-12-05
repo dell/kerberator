@@ -236,6 +236,25 @@ def _parse_time(value: str | None) -> datetime | None:
 
 def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], ApprovalDecision],
               *, runner: common.Runner | None = None) -> AgentRun:
+    # Live execution is strictly containerized. Caller-supplied test runners are
+    # allowed ONLY for fixture tests; never bypass the live isolation gate.
+    if request.mode == "live":
+        # Preserve the shared adapter's mutation preflight before checking
+        # the container execution backend.
+        if (not request.allowed_verbs
+                or any(verb not in common.READ_ONLY_VERBS
+                       for verb in request.allowed_verbs)):
+            raise common.AdapterError(
+                "codex CLI adapter cannot dispatch live mutations through the evaluator"
+            )
+        if runner is not None:
+            raise common.IsolationError("live Codex forbids a caller-supplied subprocess runner")
+        from agents.codex_container import live_codex_runner
+        with live_codex_runner(request) as isolated_runner:
+            return common.execute(PROVIDER, request, approval_callback,
+                                  build_argv=build_argv, parse=parse,
+                                  runner=isolated_runner, skill_dir=SKILL_DIR,
+                                  parse_stderr=parse_stderr)
     return common.execute(PROVIDER, request, approval_callback,
                           build_argv=build_argv, parse=parse, runner=runner,
                           skill_dir=SKILL_DIR, parse_stderr=parse_stderr)

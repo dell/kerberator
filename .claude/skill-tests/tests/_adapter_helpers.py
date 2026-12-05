@@ -77,7 +77,7 @@ class AdapterTestCase(unittest.TestCase):
                       timeout_seconds=60.0, workspace_dir=str(self.workspace),
                       agent_context="kind-kerberator", namespace="kerberator-demo",
                       agent_kubeconfig_path="/private/agent.kubeconfig",
-                      allowed_verbs=("get", "list"), skill_access=arm == "skill", run_id="run-1")
+                      allowed_verbs=("get", "list"), skill_access=arm == "skill", run_id="run-1", mode="fixture")
         values.update(overrides)
         return ExecutionRequest(**values)
 
