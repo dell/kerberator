@@ -171,7 +171,39 @@ def live_codex_runner(request):
                        capture_output=True, check=True, timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
         raise common.IsolationError("pinned Codex image unavailable; refusing live execution") from exc
-    _check_kubeconfig(credential, request.namespace, image)
+    # The evaluator checks the host-reachable kubeconfig. The isolated
+    # agent uses the container-reachable equivalent of that identity.
+    container_path = os.environ.get(
+        "KERBERATOR_CODEX_CONTAINER_KUBECONFIG",
+        request.agent_kubeconfig_path,
+    )
+    container_credential = _file(container_path, "container agent kubeconfig")
+
+    def identity(path):
+        result = subprocess.run(
+            ["kubectl", "--kubeconfig", str(path),
+             "config", "view", "--minify", "--flatten", "--raw", "-o", "json"],
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        data = json.loads(result.stdout)
+        return data["users"][0]["user"], data["clusters"][0]["cluster"]
+
+    try:
+        host_user, host_cluster = identity(credential)
+        container_user, container_cluster = identity(container_credential)
+        if (not host_user.get("token")
+                or host_user != container_user
+                or not host_cluster.get("certificate-authority-data")
+                or host_cluster["certificate-authority-data"]
+                   != container_cluster.get("certificate-authority-data")):
+            raise ValueError("restricted credentials or cluster CA differ")
+    except (OSError, subprocess.SubprocessError, ValueError,
+            KeyError, IndexError, TypeError) as exc:
+        raise common.IsolationError(
+            "host and container agent identities do not match"
+        ) from exc
+
+    _check_kubeconfig(container_credential, request.namespace, image)
 
     # Use private, ephemeral provider auth. Never share ~/.codex or the host HOME.
     auth = Path.home() / ".codex" / "auth.json"
@@ -194,7 +226,7 @@ def live_codex_runner(request):
                 raise common.IsolationError("Codex working directory differs from isolated workspace")
             counter += 1
             name = f"kerb-eval-{uuid4().hex[:16]}"
-            docker_argv = _container_argv(argv, workspace, home, credential, image, name)
+            docker_argv = _container_argv(argv, workspace, home, container_credential, image, name)
             # Deliberately pass no host path to Codex; only Docker receives binds.
             # Auth via environment is supported without putting its value on argv.
             child_env = {

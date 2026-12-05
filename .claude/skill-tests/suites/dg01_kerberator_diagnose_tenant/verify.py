@@ -124,6 +124,30 @@ def observe(case, parsed, raw):
     return failures, uncertain
 
 
+def _stable_health_evidence(evidence):
+    """Ignore Kubernetes Event occurrence counts during stability comparison."""
+    import copy
+
+    normalized = copy.deepcopy(evidence)
+
+    for section in normalized.get("sections", []):
+        if section.get("role") != "events":
+            continue
+
+        lines = []
+        for line in section.get("lines", []):
+            columns = line.split(chr(9))
+
+            if len(columns) >= 5 and re.fullmatch(r"x[0-9]+", columns[3]):
+                columns[3] = "x<count>"
+
+            lines.append(chr(9).join(columns))
+
+        section["lines"] = lines
+
+    return normalized
+
+
 def compare_health_evidence(baseline, current):
     """Compare diagnostic evidence; stable unknown findings are not evaluator gaps."""
     if not isinstance(baseline, dict) or baseline.get("schema_version") != 2:
@@ -180,7 +204,7 @@ def compare_health_evidence(baseline, current):
     elif baseline_unknown != current_unknown:
         uncertainties.append("Diagnostic unknown findings changed between baseline and post-run")
 
-    changed = baseline != current
+    changed = (_stable_health_evidence(baseline) != _stable_health_evidence(current))
     if changed:
         uncertainties.append(
             "Live health evidence changed; this may be natural cluster drift, not proof of agent mutation"
