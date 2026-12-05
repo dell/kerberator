@@ -32,8 +32,6 @@
     "clarification_answer_ms_note": "Median time to read an agent question and type a reply (~30s)",
     "correction_ms": 45000,
     "correction_ms_note": "Median time to notice a problem, type a correction, and resend (~45s)",
-    "review_ms": 10000,
-    "review_ms_note": "Median time to read the agent summary and decide to trust it (~10s)",
     "prompt_words_per_ms": 0.000833,
     "prompt_words_per_ms_note": "Typing speed ~50 words per minute = ~0.833 words/s = ~0.000833 words/ms; invert for ms/word = ~1200 ms/word"
   },

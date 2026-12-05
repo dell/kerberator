@@ -1,0 +1,11 @@
+{
+  "suite_cases": {
+    "dg01_kerberator_diagnose_tenant": ["dg01-01-healthy"]
+  },
+  "provider": "mock",
+  "model": null,
+  "arms": ["skill", "no_skill"],
+  "trials_per_arm": 3,
+  "execution_mode": "plan",
+  "max_trials": 12
+}

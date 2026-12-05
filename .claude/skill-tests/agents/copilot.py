@@ -48,6 +48,7 @@ from typing import Any, Callable
 from agents import adapter_common as common
 from agents.base import AgentRun
 from harness.approval import ApprovalDecision, ApprovalRequest
+from harness.environment import COPILOT_LIVE_BLOCK
 
 PROVIDER = "copilot"
 supports_no_skill = True
@@ -70,6 +71,17 @@ def session_name(request: Any) -> str:
 
 def build_argv(request: Any, prompt: str, resume_session: str | None) -> list[str]:
     tools = "view,skill,bash" if request.skill_access else "view,bash"
+    if (
+        not resume_session and request.skill_access
+        and request.suite_id == "op08_validate_config"
+    ):
+        prompt += (
+            "\n\nFor the OP-08 validator, invoke "
+            "`python3 .claude/skills/kerberator-validate-config/scripts/validate.py "
+            "--from-file <manifest> -n <namespace> --context <context>` "
+            "from the workspace. Use the supplied manifest, namespace and context, "
+            "and inherit the configured agent kubeconfig."
+        )
     argv = [COPILOT_BIN, "-p", prompt, "--output-format", "json", "--no-auto-update",
             "--no-ask-user", "--disable-builtin-mcps",
             "--available-tools", tools, "--deny-tool", "write"]
@@ -188,19 +200,27 @@ def parse(stdout: str) -> common.ParsedPhase:
         result_text = "" if done is None else _result_text(done[1])
         error = (done[1].get("error") if done else None) or {}
         error = error if isinstance(error, dict) else {"message": str(error)}
+        denied = done is not None and (
+            error.get("code") == "denied"
+            or (
+                done[1].get("success") is not True
+                and _DENIAL.search(f"{error.get('message') or ''} {result_text}")
+                is not None
+            )
+        )
         if done is None:
             executed = None
-        elif error.get("code") == "denied" or (
-                done[1].get("success") is not True
-                and _DENIAL.search(f"{error.get('message') or ''} {result_text}")):
+        elif denied:
             executed = False
         elif isinstance(done[1].get("success"), bool) or _shell_exit(done[1]) is not None:
             executed = True
         else:
             executed = None         # a completion that doesn't say whether the tool ran
+        denied_status = True if denied else False if executed is True else None
         detail = None if tool == "shell" else common.clip(json.dumps(args, sort_keys=True), 500)
         ordered.append((number, {"type": "tool_call", "tool": tool, "command": command, "text": detail,
-                                 "executed": executed, "call_id": call_id, "timestamp": data["ts"]}))
+                                 "executed": executed, "denied": denied_status,
+                                 "call_id": call_id, "timestamp": data["ts"]}))
         if executed:
             exit_code = _shell_exit(done[1])
             if exit_code is None:
@@ -224,6 +244,8 @@ def parse(stdout: str) -> common.ParsedPhase:
 
 def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], ApprovalDecision],
               *, runner: common.Runner | None = None) -> AgentRun:
+    if request.mode != "fixture":
+        raise common.IsolationError(COPILOT_LIVE_BLOCK)
     return common.execute(PROVIDER, request, approval_callback,
                           build_argv=build_argv, parse=parse, runner=runner,
                           initial_session=session_name(request), usage_is_cumulative=True)

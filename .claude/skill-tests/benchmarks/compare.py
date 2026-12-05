@@ -43,7 +43,12 @@ _METRICS: dict[str, tuple[str, ...]] = {
     "output_tokens": ("usage", "output_tokens"),
     "total_tokens": ("usage", "total_tokens"),
     "cost_usd": ("usage", "cost_usd"),
-    "tool_calls": ("usage", "tool_calls"),  # only if explicitly recorded
+    "tool_calls": ("usage", "tool_calls"),  # attempted calls; complete traces only
+    "tool_calls_attempted": ("usage", "tool_calls_attempted"),
+    "tool_calls_executed": ("usage", "tool_calls_executed"),
+    "tool_calls_denied": ("usage", "tool_calls_denied"),
+    "tool_calls_not_executed": ("usage", "tool_calls_not_executed"),
+    "tool_calls_unknown": ("usage", "tool_calls_unknown"),
     "approval_requests": ("human_effort", "approval_requests"),
     "approval_decisions": ("human_effort", "approval_decisions"),
     "estimated_human_seconds": ("human_effort", "collector_metrics", "modeled_seconds"),

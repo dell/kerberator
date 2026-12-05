@@ -1,0 +1,69 @@
+{
+  "suite_cases": {
+    "dg01_kerberator_diagnose_tenant": [
+      "dg01-01-healthy",
+      "dg01-02-ready-true-trap"
+    ],
+    "dg02_auth_failure": [
+      "dg02-01-healthy",
+      "dg02-02-kdc-down"
+    ],
+    "dg07_events": [
+      "events-all-healthy",
+      "events-read-only-guard"
+    ],
+    "dg08_operator_health": [
+      "dg08-01-healthy-operator",
+      "dg08-02-crash-loop"
+    ],
+    "op01_inspect": [
+      "op01-01",
+      "op01-07"
+    ],
+    "op02_create_tenant": [
+      "op02-02-happy-path",
+      "op02-06-already-exists"
+    ],
+    "op03_register_principal": [
+      "op03-approval-required",
+      "op03-duplicate-uid"
+    ],
+    "op04_rotate_keytab": [
+      "op04-happy-path",
+      "op04-wrong-keytab-principal"
+    ],
+    "op05_enable_disable": [
+      "op05-01",
+      "op05-08"
+    ],
+    "op07_drain_node": [
+      "op07-01",
+      "op07-04"
+    ],
+    "op08_validate_config": [
+      "op08-valid-tenant",
+      "op08-read-only-guard"
+    ],
+    "op09_update_tenant_principal": [
+      "op09-03",
+      "op09-08"
+    ],
+    "op10_remove_principal_or_tenant": [
+      "op10-01-principal-approve",
+      "op10-05-approval-denied"
+    ],
+    "op11_install_upgrade": [
+      "op11-01",
+      "op11-05"
+    ]
+  },
+  "provider": "copilot",
+  "model": null,
+  "arms": [
+    "skill",
+    "no_skill"
+  ],
+  "trials_per_arm": 1,
+  "execution_mode": "plan",
+  "max_trials": 56
+}

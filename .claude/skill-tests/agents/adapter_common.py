@@ -40,9 +40,11 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from agents.base import AgentEvent, AgentRun
 from harness.approval import ApprovalDecision, ApprovalRequest
+from harness.environment import READ_ONLY_VERBS
 
 SKILL_PREFIX = "kerberator-"
 # .claude/skill-tests/agents/adapter_common.py -> .claude/skills
@@ -506,23 +508,73 @@ def repo_access(events: list[AgentEvent]) -> list[str]:
 
 
 def agent_env(request: Any, extra: dict | None = None) -> dict:
-    """Environment for the agent process: the agent's own kubeconfig only.
+    """Build a minimal provider environment with only its auth mechanisms.
 
     The evaluator's KUBECONFIG is never inherited. Without an agent kubeconfig
     (offline fixture mode) kubectl gets an empty config and cannot reach a cluster.
     """
     root = str(REPO_ROOT.resolve())
-    # Also drop anything that points at the Kerberator checkout (PWD, OLDPWD,
-    # host-tool variables), so the agent cannot discover the repo from its env.
-    # HOME stays: the CLIs need it to find their login.
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("KUBECONFIG", "PWD", "OLDPWD", "PATH") and not k.startswith("KERBERATOR_EVAL")
-           and (k == "HOME" or not _names_path(v, root))}
-    # PATH is needed; keep it but drop entries inside the checkout (e.g. a repo venv).
-    env["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep)
-                                  if p and not _names_path(p, root))
-    env["KUBECONFIG"] = request.agent_kubeconfig_path or os.devnull
-    env.update(extra or {})
+    provider_auth = {
+        "claude": {
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+            "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ROLE_ARN",
+            "AWS_WEB_IDENTITY_TOKEN_FILE", "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION",
+            "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_REGION",
+        },
+        "copilot": {"GH_TOKEN", "GITHUB_TOKEN"},
+        "codex": {"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT"},
+    }
+    allowed_auth = provider_auth.get(getattr(request, "provider", ""), set())
+    proxy_keys = {
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    }
+    credential_name = re.compile(
+        r"(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|KUBECONFIG|PROFILE)",
+        re.I,
+    )
+    env = {}
+    for key, value in os.environ.items():
+        if (key in ("KUBECONFIG", "PWD", "OLDPWD") or key in proxy_keys
+                or key.startswith("KERBERATOR_")
+                or (key.startswith(("AWS_", "AZURE_", "GOOGLE_", "CLOUDSDK_", "KUBERNETES_", "KRB5"))
+                    and key not in allowed_auth)
+                or (credential_name.search(key) and key not in allowed_auth)
+                or (key != "HOME" and _names_path(value, root))):
+            continue
+        env[key] = value
+    env["PATH"] = os.pathsep.join(
+        entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if entry and not _names_path(entry, root)
+    )
+    for key in proxy_keys:
+        value = os.environ.get(key)
+        if value and not _names_path(value, root):
+            try:
+                parts = urlsplit(value if "://" in value else f"//{value}")
+                if not parts.username and not parts.password:
+                    env[key] = value
+            except ValueError:
+                continue
+    expected_kubeconfig = request.agent_kubeconfig_path or os.devnull
+    if extra is not None and not isinstance(extra, dict):
+        raise AdapterError("provider environment overrides must be a mapping")
+    extra = extra or {}
+    for key, value in extra.items():
+        if key == "KUBECONFIG":
+            if value != expected_kubeconfig:
+                raise AdapterError("provider environment cannot override the trusted agent kubeconfig")
+            continue
+        if key not in allowed_auth:
+            raise AdapterError("unsupported provider environment override")
+        if not isinstance(value, str) or not value:
+            raise AdapterError("provider authentication overrides must be non-empty strings")
+        env[key] = value
+    env["KUBECONFIG"] = expected_kubeconfig
     return env
 
 
@@ -578,6 +630,14 @@ def execute(provider: str, request: Any,
     """
     if request.provider != provider:
         raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
+    if request.mode != "fixture" and (
+        request.mode != "live"
+        or not request.allowed_verbs
+        or any(verb not in READ_ONLY_VERBS for verb in request.allowed_verbs)
+    ):
+        raise AdapterError(
+            f"{provider} CLI adapter cannot dispatch live mutations through the evaluator"
+        )
     workspace = prepare_workspace(request, skill_dir)
     runner = runner or run_cli
     env = agent_env(request, extra_env)

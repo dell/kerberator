@@ -52,7 +52,7 @@ This skill has two roles:
 Run from this skill's base directory:
 
 ```
-scripts/validate.py --from-file <path> [-n NS] [--context C] [--kubeconfig F]
+python3 scripts/validate.py --from-file <path> [-n NS] [--context C] [--kubeconfig F]
 ```
 
 - `--from-file <path>` is required. It must be a YAML file on this
@@ -86,7 +86,7 @@ result still exits 0, matching how other skills treat warnings.
 0. **Choose the cluster.** Follow kerberator-inspect's rules.
 1. **Find the file.** If the user pasted YAML in chat, ask for the file
    path; the script needs a file. Never write it out yourself.
-2. **Validate:** `scripts/validate.py --from-file <path> -n <ns>`.
+2. **Validate:** `python3 scripts/validate.py --from-file <path> -n <ns>`.
 3. **Report.**
    - `invalid`: list every `fail` with the fix from
      `references/checks.md`. Say the YAML should NOT be applied as-is.
@@ -105,7 +105,7 @@ result still exits 0, matching how other skills treat warnings.
 
 Other skills call this script before their mutating step. They should:
 
-1. Run `scripts/validate.py --from-file <manifest> -n <ns>` once.
+1. Run `python3 scripts/validate.py --from-file <manifest> -n <ns>` once.
 2. Parse `STATUS:` from the first line.
    - `invalid` → stop. Surface every `fail` line and the fix. Do NOT
      proceed to apply/patch. Suggest the user fix the YAML and re-run.
