@@ -169,7 +169,7 @@
     "skill",
     "no_skill"
   ],
-  "trials_per_arm": 1,
-  "execution_mode": "live",
-  "max_trials": 268
+  "trials_per_arm": 2,
+  "execution_mode": "plan",
+  "max_trials": 536
 }

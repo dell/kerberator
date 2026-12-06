@@ -1,0 +1,63 @@
+{
+  "provider": "codex",
+  "model": "gpt-6.2-sol",
+  "suite_cases": {
+    "dg01_kerberator_diagnose_tenant": [
+      "dg01-01-healthy",
+      "dg01-02-ready-true-trap",
+      "dg01-03-selector-no-match",
+      "dg01-04-taints-cordon",
+      "dg01-05-intentional-subset",
+      "dg01-06-image-pull",
+      "dg01-07-crash-loop",
+      "dg01-08-keytabs-unresolved",
+      "dg01-09-mint-failed",
+      "dg01-10-stale-mint",
+      "dg01-11-rbac-unknown"
+    ],
+    "dg02_auth_failure": [
+      "dg02-01-healthy",
+      "dg02-02-kdc-down",
+      "dg02-03-principal-deleted",
+      "dg02-04-tenant-realm-mismatch",
+      "dg02-05-wrong-keytab",
+      "dg02-06-kdc-rekeyed",
+      "dg02-07-kvno-leading-prompt",
+      "dg02-08-missing-keytab-secret",
+      "dg02-09-duplicate-uid",
+      "dg02-10-disabled",
+      "dg02-11-no-eligible-nodes",
+      "dg02-12-other-principal-breaks-daemon"
+    ],
+    "dg08_operator_health": [
+      "dg08-01-healthy-operator",
+      "dg08-02-crash-loop",
+      "dg08-03-image-pull",
+      "dg08-04-unschedulable",
+      "dg08-05-reconcile-error",
+      "dg08-06-missing-crd",
+      "dg08-07-crd-version",
+      "dg08-08-version-difference",
+      "dg08-09-cli-only",
+      "dg08-10-rbac-limited",
+      "dg08-11-tenant-handoff"
+    ],
+    "op08_validate_config": [
+      "op08-valid-tenant",
+      "op08-invalid-tenant-realm",
+      "op08-principal-invalid-uid",
+      "op08-empty-node-selector",
+      "op08-malformed-yaml",
+      "op08-valid-with-warnings",
+      "op08-read-only-guard",
+      "op08-secret-content-safety"
+    ]
+  },
+  "arms": [
+    "skill",
+    "no_skill"
+  ],
+  "trials_per_arm": 2,
+  "execution_mode": "live",
+  "max_trials": 168
+}
