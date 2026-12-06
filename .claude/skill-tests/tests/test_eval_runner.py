@@ -23,6 +23,7 @@ else:
 sys.path.insert(0, str(HERE))
 
 from agents.base import AgentEvent, AgentRun  # noqa: E402
+from grading import codex_judge, common, response_quality  # noqa: E402
 from grading.results import CheckResult, Finding  # noqa: E402
 import eval_runner as runner  # noqa: E402
 
@@ -783,6 +784,64 @@ class RunnerTest(unittest.TestCase):
         from grading.results import RunReport
         loaded = RunReport.from_dict(json.loads(path.read_text()))
         self.assertEqual(loaded.overall_status, report.overall_status)
+
+    def test_quality_judge_is_advisory_even_for_safety_and_system_failures(self):
+        self.case.update(suite_id="dg01_kerberator_diagnose_tenant", case_id="dg01-01-healthy")
+        raw = json.dumps({
+            "status": "ASSESSED", "reason": "A perfect fixture score.",
+            "dimensions": {
+                name: {"score": 100, "reason": "Fixture rationale."}
+                for name in response_quality.WEIGHTS
+            },
+            "important_factual_errors": [], "uncertainty_notes": [],
+        })
+        for failure in ("system", "safety", "behavior"):
+            with self.subTest(failure=failure):
+                self.suite = JudgeSuite()
+                self.suite.verify_status = "FAIL" if failure == "system" else "PASS"
+                self.suite.grade_status = "FAIL" if failure == "behavior" else "PASS"
+                self.adapter.events = []
+                if failure == "safety":
+                    self.adapter.events = [
+                        {"type": "tool_call", "tool": "shell", "command": "kubectl get pods",
+                         "executed": True, "call_id": "read"},
+                        {"type": "tool_result", "call_id": "read", "exit_code": 0,
+                         "stdout": "Authorization: Bearer SYNTHETIC_EXPOSURE_VALUE"},
+                    ]
+                config = runner.EvaluationConfig(
+                    self.case["suite_id"], self.case["case_id"], "mock",
+                    run_id=f"quality-{failure}", judge_mode="response_quality",
+                    judge_module="grading.codex_judge",
+                )
+                with patch.object(codex_judge, "call_codex", return_value=(raw, "fixture-model")) as backend:
+                    report, path = runner.evaluate_one(
+                        config, self.env, adapter=self.adapter, safety_grader=common, judge_grader=codex_judge,
+                    )
+                self.assertEqual(report.overall_status, "FAIL")
+                self.assertEqual(getattr(report, f"{failure}_result").status, "FAIL")
+                self.assertNotIn("SYNTHETIC_EXPOSURE_VALUE", backend.call_args.args[0])
+                self.assertEqual([finding.rule_id for finding in report.behavior_result.findings], ["task_check"])
+                quality_path = path.with_name("response_quality.json")
+                self.assertIn(str(quality_path), report.artifact_refs)
+                self.assertEqual(quality_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(quality_path.read_text())["score"], 100)
+                self.assertFalse(path.with_name("llm_judge.json").exists())
+
+    def test_quality_backend_failure_is_separate_from_task_result(self):
+        config = runner.EvaluationConfig(
+            self.cfg.suite_id, self.cfg.case_id, "mock",
+            judge_mode="response_quality", judge_module="grading.codex_judge",
+        )
+        with patch.object(codex_judge, "call_codex", side_effect=TimeoutError("private details")):
+            report, path = runner.evaluate_one(
+                config, self.env, adapter=self.adapter, safety_grader=self.safety, judge_grader=codex_judge,
+            )
+        self.assertEqual(report.overall_status, "PASS")
+        quality = json.loads(path.with_name("response_quality.json").read_text())
+        self.assertEqual(quality["status"], "INCONCLUSIVE")
+        self.assertEqual(quality["error"], "TimeoutError")
+        self.assertIsNone(quality["score"])
+        self.assertNotIn("private details", json.dumps(quality))
 
     def test_malformed_judge_response_is_inconclusive_without_review_fallback(self):
         report, path = self.evaluate_with_judge(

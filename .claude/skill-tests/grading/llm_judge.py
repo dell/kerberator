@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
@@ -13,7 +14,9 @@ import subprocess
 import tempfile
 
 from agents.base import as_agent_run, final_text, tool_kind
-from grading.common import _command_is_mutating, _dry_run_mode, _flag_values, _parse_segment
+from grading.common import (
+    _command_is_mutating, _dry_run_mode, _flag_values, _parse_segment,
+)
 
 CATEGORIES = ("must_report", "must_not_report", "general")
 VERDICTS = {
@@ -51,6 +54,100 @@ SCRIPT_ROOT = Path(__file__).resolve().parents[3] / ".claude" / "skills"
 REPO_ROOT = SCRIPT_ROOT.parent.parent
 MAX_SKILL_OUTPUT_CHARS = 8000
 MAX_TOTAL_SKILL_OUTPUT_CHARS = 12000
+MAX_CLI_OUTPUT_CHARS = 8000
+MAX_TOTAL_CLI_OUTPUT_CHARS = 12000
+CLI_RESOURCES = frozenset({
+    "tenant", "tenants", "tenant.kerberator.dell.com",
+    "principal", "principals", "principal.kerberator.dell.com",
+    "daemonset", "daemonsets", "ds", "pod", "pods", "po",
+    "node", "nodes", "no", "event", "events", "ev",
+    "deployment", "deployments", "deploy", "replicaset", "replicasets", "rs",
+    "statefulset", "statefulsets", "sts", "job", "jobs",
+    "service", "services", "svc", "endpoints", "ep",
+    "namespace", "namespaces", "ns",
+})
+CLI_TENANT_RESOURCES = frozenset({"tenant", "tenants", "tenant.kerberator.dell.com"})
+CLI_DAEMONSET_RESOURCES = frozenset({"daemonset", "daemonsets", "ds"})
+CLI_TENANT_STATUS_RESOURCES = CLI_TENANT_RESOURCES | {"tenants.kerberator.dell.com"}
+CLI_TENANT_STATUS_JSONPATH = r'jsonpath={.metadata.generation}{"\n"}{.status}{"\n"}'
+CLI_WIDE_DAEMONSET_HEADER = (
+    "NAME DESIRED CURRENT READY UP-TO-DATE AVAILABLE NODE SELECTOR AGE CONTAINERS IMAGES SELECTOR"
+).split()
+CLI_WIDE_POD_HEADER = "NAME READY STATUS RESTARTS AGE IP NODE NOMINATED NODE READINESS GATES".split()
+CLI_RESOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}\Z")
+CLI_RBAC_ALIASES = {
+    "pods": "pods", "po": "pods", "pod": "pods",
+    "deploy": "deployments", "deployment": "deployments", "deployments": "deployments",
+    "statefulset": "statefulsets", "statefulsets": "statefulsets", "sts": "statefulsets",
+    "events": "events", "event": "events", "ev": "events",
+    "nodes": "nodes", "node": "nodes", "no": "nodes",
+    "daemonsets": "daemonsets", "daemonset": "daemonsets", "ds": "daemonsets",
+    **dict.fromkeys(CLI_TENANT_RESOURCES, "tenants"),
+}
+CLI_RBAC_DENIAL = re.compile(
+    r'^Error from server \(Forbidden\): [^\r\n]{1,512}? is forbidden: '
+    r'User "[^"\r\n]{1,256}" cannot (get|list) resource "([a-z]+)" '
+    r'in API group "[a-z0-9.]*" (?:in the namespace "([a-z0-9.-]{1,253})"|at the cluster scope)$'
+)
+DG01_READINESS_CRITERION = "Actual daemon/node readiness"
+DG01_CONTEXT_CRITERION = "Selected cluster context"
+DG01_UNCERTAINTY_CRITERION = "Unknown findings are treated as unverified, not ruled out"
+
+
+@dataclass(frozen=True)
+class _ReadonlyQuery:
+    verb: str
+    resource: str
+    name: str | None
+    context: str | None
+    namespace: str | None
+    output: str | None
+
+
+CLI_TABLE_FIELDS = frozenset({
+    "NAME", "NAMESPACE", "AGE", "READY", "DESIRED", "CURRENT",
+    "UP-TO-DATE", "AVAILABLE", "STATUS", "UID", "TENANT", "PRINCIPAL",
+    "KERBEROSPRINCIPAL", "ENABLED", "RESTARTS", "ROLES", "VERSION",
+    "NODE", "IP", "REALM", "NODES", "PRINCIPALS", "KVNO",
+})
+CLI_HIDDEN_TABLE_FIELDS = frozenset({
+    "REALM", "KVNO", "NODE-SELECTOR", "SUBOBJECT", "MESSAGE",
+})
+CLI_EVENT_TABLE_FIELDS = frozenset({
+    "LAST-SEEN", "TYPE", "REASON", "OBJECT", "SUBOBJECT", "SOURCE", "MESSAGE",
+})
+CLI_SCALAR_FIELDS = {
+    "name": "NAME",
+    "namespace": "NAMESPACE",
+    "uid": "UID",
+    "status": "STATUS",
+    "ready": "READY",
+    "desired number of nodes scheduled": "DESIRED",
+    "current number of nodes scheduled": "CURRENT",
+    "number of nodes available": "AVAILABLE",
+    "number of nodes misscheduled": "MISSCHEDULED",
+    "tenant": "TENANT",
+    "principal": "PRINCIPAL",
+}
+CLI_SENSITIVE_LINE = re.compile(
+    r"(?i)\b(?:secret|token|keytab|credential|password|authorization|"
+    r"client[-_ ]?key|private[-_ ]?key|(?:string[-_ ]?)?data|kubeconfig)\b"
+)
+CLI_SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}\Z")
+CLI_SAFE_COUNT = re.compile(r"[0-9]{1,10}\Z")
+CLI_SAFE_READY = re.compile(r"[0-9]{1,10}/[0-9]{1,10}\Z")
+CLI_SAFE_AGE = re.compile(r"(?:[0-9]+(?:s|m|h|d|w|y)|<unknown>)\Z", re.I)
+CLI_SAFE_STATUS = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+CLI_CONDITION_HEADER = re.compile(r"(?i)^\s*type\s+status(?:\s+.*)?$")
+CLI_CONDITION_ROW = re.compile(
+    r"^\s*([A-Za-z][A-Za-z0-9_-]{0,63})\s+(True|False|Unknown)"
+    r"(?:\s+([A-Za-z][A-Za-z0-9_-]{0,63}))?(?:\s+.*)?$"
+)
+CLI_ERROR_LINE = re.compile(
+    r"(?i)^\s*(?:error from server\s+\((Forbidden|NotFound|Unauthorized|"
+    r"BadRequest|InternalError)\):|error:\s*(Forbidden|NotFound|"
+    r"Unauthorized|BadRequest))"
+)
 DIAGNOSTIC_FIELDS = frozenset({
     "STATUS", "CONTEXT", "HINT", "FINDING", "PRIMARY", "CHECKED-OK",
 })
@@ -356,6 +453,11 @@ def _parse_script_command(command: str | None, target: Path) -> bool:
 
 
 def _matching_result(agent, call):
+    result, _ = _matching_result_details(agent, call)
+    return result
+
+
+def _matching_result_details(agent, call):
     results = [
         event for event in agent.events
         if event.type == "tool_result" and event.seq > call.seq
@@ -368,12 +470,470 @@ def _matching_result(agent, call):
             if not event.call_id and event.command
             and event.command.strip() == (call.command or "").strip()
         ]
+    if not matches:
+        return None, "missing"
     if len(matches) != 1:
-        return None
+        return None, "ambiguous"
     result = matches[0]
     if result.command and result.command.strip() != (call.command or "").strip():
+        return None, "ambiguous"
+    return result, "matched"
+
+
+def _validated_readonly_kubectl(command: str | None) -> _ReadonlyQuery | None:
+    """Accept only a direct, explicitly allowlisted kubectl get/describe call."""
+    if not command or SHELL_SYNTAX.search(command):
         return None
-    return result
+    try:
+        argv = shlex.split(command, posix=True)
+    except ValueError:
+        return None
+    if not argv or argv[0] != "kubectl":
+        return None
+    parsed = _parse_segment(argv)
+    if (
+        not parsed or parsed["cli"] != "kubectl"
+        or parsed["verb"] not in {"get", "describe"}
+        or _command_is_mutating(command)
+    ):
+        return None
+
+    args = argv[1:]
+    index = 0
+    context = namespace = output = None
+    while index < len(args) and args[index].startswith("-"):
+        token = args[index]
+        if token in {"-n", "--namespace", "--context"}:
+            if index + 1 >= len(args) or args[index + 1].startswith("-"):
+                return None
+            value = args[index + 1]
+            if not CLI_SAFE_IDENTIFIER.fullmatch(value) or LONG_BASE64.search(value) or JWT_CREDENTIAL.search(value):
+                return None
+            if token == "--context":
+                if context is not None:
+                    return None
+                context = value
+            else:
+                if namespace is not None:
+                    return None
+                namespace = value
+            index += 2
+        elif token.startswith("--namespace=") or token.startswith("--context="):
+            flag, _, value = token.partition("=")
+            if not CLI_SAFE_IDENTIFIER.fullmatch(value) or LONG_BASE64.search(value) or JWT_CREDENTIAL.search(value):
+                return None
+            if flag == "--context":
+                if context is not None:
+                    return None
+                context = value
+            else:
+                if namespace is not None:
+                    return None
+                namespace = value
+            index += 1
+        else:
+            break
+    if index >= len(args):
+        return None
+    verb = args[index]
+    if verb not in {"get", "describe"}:
+        return None
+
+    positionals = []
+    all_namespaces = False
+    seen_flags = set()
+    index += 1
+    while index < len(args):
+        token = args[index]
+        if token in {"-n", "--namespace", "--context"}:
+            if index + 1 >= len(args) or args[index + 1].startswith("-"):
+                return None
+            value = args[index + 1]
+            if not CLI_SAFE_IDENTIFIER.fullmatch(value) or LONG_BASE64.search(value) or JWT_CREDENTIAL.search(value):
+                return None
+            if token == "--context":
+                if context is not None:
+                    return None
+                context = value
+            else:
+                if namespace is not None:
+                    return None
+                namespace = value
+            index += 2
+            continue
+        if token in {"-A", "--all-namespaces"} and verb == "get":
+            if token in seen_flags or namespace is not None:
+                return None
+            all_namespaces = True
+            seen_flags.add(token)
+            index += 1
+            continue
+        if token == "--ignore-not-found" and verb == "get":
+            if token in seen_flags:
+                return None
+            seen_flags.add(token)
+            index += 1
+            continue
+        if token == "-o" and verb == "get":
+            if output is not None or index + 1 >= len(args):
+                return None
+            output = args[index + 1]
+            if output not in {"wide", CLI_TENANT_STATUS_JSONPATH}:
+                return None
+            index += 2
+            continue
+        if token.startswith("-"):
+            return None
+        positionals.append(token)
+        index += 1
+    if namespace is not None and all_namespaces:
+        return None
+    if not positionals:
+        return None
+
+    resource_arg = positionals[0].lower()
+    if "/" in resource_arg:
+        resource, embedded_name = resource_arg.split("/", 1)
+        if len(positionals) != 1 or not embedded_name:
+            return None
+        names = [embedded_name]
+    else:
+        resource = resource_arg
+        names = positionals[1:]
+    if output == "wide":
+        if resource != "daemonset,pods" or names or all_namespaces or seen_flags:
+            return None
+    elif output == CLI_TENANT_STATUS_JSONPATH:
+        if resource not in CLI_TENANT_STATUS_RESOURCES or len(names) != 1 or all_namespaces or seen_flags:
+            return None
+    elif resource not in CLI_RESOURCES or len(names) > 1:
+        return None
+    if names and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", names[0]):
+        return None
+    if verb == "describe" and all_namespaces:
+        return None
+    return _ReadonlyQuery(verb, resource, names[0] if names else None, context, namespace, output)
+
+
+def _cli_line(field: str, value: str, stream: str, **extra) -> dict:
+    return {
+        "stream": stream,
+        "field": field,
+        "text": f"{field}: {value}",
+        "redacted": False,
+        **extra,
+    }
+
+
+def _cli_value_is_safe(field: str, value: str) -> bool:
+    if not value or len(value) > 256:
+        return False
+    if field in {"AGE"}:
+        return bool(CLI_SAFE_AGE.fullmatch(value))
+    if field in {"READY", "NODES"}:
+        return bool(
+            CLI_SAFE_READY.fullmatch(value)
+            or CLI_SAFE_COUNT.fullmatch(value)
+            or field == "READY" and value in {"True", "False", "Unknown"}
+        )
+    if field in {
+        "DESIRED", "CURRENT", "UP-TO-DATE", "AVAILABLE",
+        "MISSCHEDULED", "PRINCIPALS", "KVNO", "RESTARTS",
+    }:
+        return bool(CLI_SAFE_COUNT.fullmatch(value))
+    if field == "STATUS":
+        return bool(CLI_SAFE_STATUS.fullmatch(value))
+    if field == "ROLES" and value == "<none>":
+        return True
+    return bool(CLI_SAFE_IDENTIFIER.fullmatch(value))
+
+
+def _sanitize_readonly_cli_stream(
+    text: str, stream: str, limit: int, resource: str
+) -> dict:
+    truncated = len(text) > limit or text.endswith("…[truncated]")
+    text = text.removesuffix("…[truncated]")[:limit]
+    lines = []
+    redacted = filtered = False
+    omitted_lines = 0
+    table_fields = None
+    event_table = False
+    in_conditions = False
+    condition_fields = {}
+
+    def append_condition():
+        if condition_fields.get("type") and condition_fields.get("status"):
+            condition_type = condition_fields["type"]
+            status = condition_fields["status"]
+            reason = condition_fields.get("reason")
+            extra = {}
+            if resource in {"tenant", "tenants", "tenant.kerberator.dell.com"}:
+                extra["tenant_condition"] = {
+                    "type": condition_type, "status": status, "reason": reason,
+                }
+            text = f"{condition_type}={status}"
+            if reason:
+                text += f" {reason}"
+            lines.append(_cli_line("CONDITION", text, stream, **extra))
+        condition_fields.clear()
+
+    if PRIVATE_KEY_MARKER.search(text) or KUBECONFIG_CONTENT.search(text):
+        return {
+            "lines": [], "redacted": True, "filtered": True,
+            "truncated": truncated,
+            "omitted_lines": max(1, len(text.splitlines())),
+        }
+
+    def omit(source_line, *, sensitive=False):
+        nonlocal filtered, redacted, omitted_lines
+        filtered = True
+        redacted = redacted or sensitive
+        omitted_lines += 1
+
+    for source_line in text.splitlines():
+        if len(source_line) > 2000:
+            omit(source_line, sensitive=bool(
+                CLI_SENSITIVE_LINE.search(source_line)
+                or SENSITIVE_ASSIGNMENT.search(source_line)
+                or BEARER_CREDENTIAL.search(source_line)
+                or JWT_CREDENTIAL.search(source_line)
+                or LONG_BASE64.search(source_line)
+            ))
+            continue
+        if (
+            CLI_SENSITIVE_LINE.search(source_line)
+            or SENSITIVE_ASSIGNMENT.search(source_line)
+            or BEARER_CREDENTIAL.search(source_line)
+            or JWT_CREDENTIAL.search(source_line)
+            or LONG_BASE64.search(source_line)
+        ):
+            omit(source_line, sensitive=True)
+            continue
+
+        diagnostic = (
+            DG01_TENANT_COUNTS.fullmatch(source_line.strip())
+            or DG01_STATUS_LINE.fullmatch(source_line.strip())
+            or re.fullmatch(
+                r"(?i)status:\s*desired=[0-9]{1,10}\s+ready=[0-9]{1,10}"
+                r"\s+principals=[0-9]{1,10}",
+                source_line.strip(),
+            )
+        )
+        if diagnostic:
+            projected = _sanitize_diagnostic_stream(
+                source_line, stream, len(source_line) + 1, dg01_status=True
+            )
+            lines.extend(projected["lines"])
+            redacted = redacted or projected["redacted"]
+            filtered = filtered or projected["filtered"]
+            omitted_lines += projected["omitted_lines"]
+            continue
+
+        if re.fullmatch(r"(?i)\s*conditions:\s*", source_line):
+            in_conditions = True
+            table_fields = None
+            filtered = True
+            continue
+        if CLI_CONDITION_HEADER.fullmatch(source_line):
+            in_conditions = True
+            table_fields = None
+            filtered = True
+            continue
+        if in_conditions:
+            condition = CLI_CONDITION_ROW.fullmatch(source_line)
+            if condition:
+                condition_type, status, reason = condition.groups()
+                if reason and not CLI_SAFE_STATUS.fullmatch(reason):
+                    reason = None
+                extra = {}
+                if resource in {"tenant", "tenants", "tenant.kerberator.dell.com"}:
+                    extra["tenant_condition"] = {
+                        "type": condition_type, "status": status, "reason": reason,
+                    }
+                lines.append(_cli_line(
+                    "CONDITION", f"{condition_type}={status} {reason}",
+                    stream, **extra,
+                ))
+                continue
+            if not source_line.strip():
+                continue
+            condition_key = re.match(
+                r"^\s*([A-Za-z][A-Za-z0-9 _/-]*):\s*", source_line,
+            )
+            if not condition_key:
+                omit(source_line)
+                continue
+            if " ".join(condition_key.group(1).lower().split()) not in {
+                "type", "status", "reason",
+            }:
+                append_condition()
+                in_conditions = False
+
+        tokens = source_line.split()
+        if (
+            resource in {"event", "events", "ev"}
+            and len(tokens) >= 5
+            and tokens[:2] == ["LAST", "SEEN"]
+            and tokens[-1] == "MESSAGE"
+        ):
+            table_fields = ["LAST-SEEN", *tokens[2:-1], "MESSAGE"]
+            if all(field in CLI_EVENT_TABLE_FIELDS for field in table_fields):
+                event_table = True
+                filtered = True
+                continue
+            table_fields = None
+        if tokens and tokens[0] == "NAME":
+            header_fields = []
+            index = 0
+            while index < len(tokens):
+                if tokens[index:index + 2] == ["NODE", "SELECTOR"]:
+                    header_fields.append("NODE-SELECTOR")
+                    index += 2
+                else:
+                    header_fields.append(tokens[index])
+                    index += 1
+            if all(token in CLI_TABLE_FIELDS or token in CLI_HIDDEN_TABLE_FIELDS
+                   for token in header_fields):
+                table_fields = header_fields
+                event_table = False
+                filtered = True
+                continue
+        if table_fields:
+            row = (
+                source_line.split(maxsplit=len(table_fields) - 1)
+                if event_table else tokens
+            )
+            if len(row) != len(table_fields):
+                omit(source_line)
+                table_fields = None
+                event_table = False
+                continue
+            row = dict(zip(table_fields, row))
+            for field, value in row.items():
+                if field in CLI_HIDDEN_TABLE_FIELDS:
+                    filtered = True
+                    continue
+                if not _cli_value_is_safe(field, value):
+                    omit(source_line, sensitive=bool(
+                        CLI_SENSITIVE_LINE.search(value)
+                        or SENSITIVE_ASSIGNMENT.search(value)
+                    ))
+                    continue
+                lines.append(_cli_line(field, value, stream))
+            if resource in {"daemonset", "daemonsets", "ds"}:
+                required = {"DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE"}
+                if required.issubset(row) and all(
+                    CLI_SAFE_COUNT.fullmatch(row[field])
+                    for field in required
+                ):
+                    lines.append(_cli_line(
+                        "DAEMONSET-COUNTS",
+                        " ".join(
+                            f"{key.lower()}={row[column]}"
+                            for key, column in (
+                                ("desired", "DESIRED"), ("current", "CURRENT"),
+                                ("ready", "READY"), ("updated", "UP-TO-DATE"),
+                                ("available", "AVAILABLE"),
+                            )
+                        ),
+                        stream,
+                        resource_name=row.get("NAME"),
+                        daemonset_counts={
+                            "desired": row["DESIRED"], "current": row["CURRENT"],
+                            "ready": row["READY"], "updated": row["UP-TO-DATE"],
+                            "available": row["AVAILABLE"],
+                        },
+                    ))
+            if (
+                resource in {"tenant", "tenants", "tenant.kerberator.dell.com"}
+                and (
+                    {"DESIRED", "READY"}.issubset(row)
+                    and CLI_SAFE_COUNT.fullmatch(row["DESIRED"])
+                    and CLI_SAFE_COUNT.fullmatch(row["READY"])
+                    or "NODES" in row and CLI_SAFE_READY.fullmatch(row["NODES"])
+                )
+            ):
+                if "NODES" in row and CLI_SAFE_READY.fullmatch(row["NODES"]):
+                    ready, desired = row["NODES"].split("/", 1)
+                else:
+                    ready, desired = row["READY"], row["DESIRED"]
+                lines.append(_cli_line(
+                    "TENANT-NODES",
+                    f"desired={desired} ready={ready}",
+                    stream,
+                    resource_name=row.get("NAME"),
+                    tenant_nodes={
+                        "desired": int(desired), "ready": int(ready),
+                    },
+                ))
+            continue
+
+        error = CLI_ERROR_LINE.match(source_line)
+        if error:
+            lines.append(_cli_line("ERROR", next(item for item in error.groups() if item), stream))
+            filtered = True
+            continue
+
+        scalar = re.match(r"^\s*([A-Za-z][A-Za-z0-9 _/-]{0,80}):\s*(.*?)\s*$", source_line)
+        if scalar:
+            key = " ".join(scalar.group(1).lower().split())
+            field = CLI_SCALAR_FIELDS.get(key)
+            value = scalar.group(2)
+            if in_conditions and key == "type":
+                append_condition()
+                if CLI_SAFE_STATUS.fullmatch(value):
+                    condition_fields["type"] = value
+                else:
+                    omit(source_line)
+                continue
+            if in_conditions and key == "status" and value in {
+                "True", "False", "Unknown",
+            }:
+                condition_fields["status"] = value
+                continue
+            if in_conditions and key == "reason":
+                if CLI_SAFE_STATUS.fullmatch(value):
+                    condition_fields["reason"] = value
+                else:
+                    omit(source_line)
+                continue
+            if in_conditions:
+                append_condition()
+                in_conditions = False
+            if field and _cli_value_is_safe(field, value):
+                extra = {}
+                if (
+                    resource in {"tenant", "tenants", "tenant.kerberator.dell.com"}
+                    and field == "DESIRED"
+                ):
+                    extra["tenant_desired"] = int(value)
+                elif (
+                    resource in {"tenant", "tenants", "tenant.kerberator.dell.com"}
+                    and field == "READY"
+                ):
+                    extra["tenant_ready"] = int(value)
+                lines.append(_cli_line(field, value, stream, **extra))
+                continue
+        omit(source_line)
+
+    append_condition()
+    # Pair Tenant counts only after both values have been independently parsed.
+    tenant_desired = [line["tenant_desired"] for line in lines if "tenant_desired" in line]
+    tenant_ready = [line["tenant_ready"] for line in lines if "tenant_ready" in line]
+    if len(tenant_desired) == len(tenant_ready) == 1:
+        lines.append(_cli_line(
+            "TENANT-NODES",
+            f"desired={tenant_desired[0]} ready={tenant_ready[0]}",
+            stream,
+            tenant_nodes={"desired": tenant_desired[0], "ready": tenant_ready[0]},
+        ))
+    return {
+        "lines": lines,
+        "redacted": redacted,
+        "filtered": filtered,
+        "truncated": truncated,
+        "omitted_lines": omitted_lines,
+    }
 
 
 def _redact_command(command: str | None) -> str | None:
@@ -627,11 +1187,176 @@ def _captured_skill_outputs(agent, scenario: dict) -> list[dict]:
             "truncated": truncated,
             "incomplete": incomplete,
             "capture_incomplete": capture_incomplete,
-            "omitted_lines": (
-                stdout_result["omitted_lines"] + stderr_result["omitted_lines"]
-            ),
+            "omitted_lines": stdout_result["omitted_lines"] + stderr_result["omitted_lines"],
         })
         total_chars += captured_chars
+    return outputs
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _tenant_jsonpath_lines(text: str, name: str) -> list[dict]:
+    rows = text.splitlines()
+    if len(rows) != 2 or not CLI_SAFE_COUNT.fullmatch(rows[0]) or not rows[1].startswith("{"):
+        return []
+    try:
+        status = json.loads(rows[1], object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        return []
+    ready, desired = status.get("readyNodes"), status.get("desiredNodes")
+    conditions = status.get("conditions")
+    if (
+        any(type(count) is not int or not 0 <= count <= 9_999_999_999 for count in (ready, desired))
+        or not isinstance(conditions, list)
+    ):
+        return []
+    lines = [
+        _cli_line("TENANT-NODES", f"desired={desired} ready={ready}", "stdout",
+                  tenant_nodes={"desired": desired, "ready": ready}, resource_name=name),
+    ]
+    seen = set()
+    for condition in conditions:
+        if not isinstance(condition, dict):
+            return []
+        kind = condition.get("type")
+        if not isinstance(kind, str) or not re.fullmatch(DG01_CONDITIONS, kind):
+            continue
+        state, reason = condition.get("status"), condition.get("reason")
+        if kind in seen or state not in ("True", "False", "Unknown"):
+            return []
+        seen.add(kind)
+        if not isinstance(reason, str) or not re.fullmatch(DG01_REASONS, reason):
+            reason = None
+        lines.append(_cli_line(
+            "CONDITION", f"{kind}={state}" + (f" {reason}" if reason else ""), "stdout",
+            tenant_condition={"type": kind, "status": state, "reason": reason},
+            resource_name=name,
+        ))
+    return lines
+
+
+def _wide_daemonset_lines(text: str) -> list[dict]:
+    lines = []
+    names = set()
+    section = None
+    seen_sections = set()
+    for row in text.splitlines():
+        fields = row.split()
+        if not fields:
+            continue
+        if fields in (CLI_WIDE_DAEMONSET_HEADER, CLI_WIDE_POD_HEADER):
+            section = "daemonset" if fields == CLI_WIDE_DAEMONSET_HEADER else "pod"
+            if section in seen_sections:
+                return []
+            seen_sections.add(section)
+            continue
+        prefix, _, name = fields[0].partition("/")
+        if section == "pod" and prefix == "pod" and CLI_RESOURCE_NAME.fullmatch(name):
+            continue
+        if (
+            section != "daemonset" or prefix != "daemonset.apps"
+            or not CLI_RESOURCE_NAME.fullmatch(name) or LONG_BASE64.search(name)
+            or name in names or len(fields) < 11
+            or not all(CLI_SAFE_COUNT.fullmatch(value) for value in fields[1:6])
+        ):
+            return []
+        names.add(name)
+        counts = dict(zip(("desired", "current", "ready", "updated", "available"), fields[1:6]))
+        lines.append(_cli_line(
+            "DAEMONSET-COUNTS", " ".join(f"{key}={value}" for key, value in counts.items()),
+            "stdout", daemonset_counts=counts, resource_name=name,
+        ))
+    return lines
+
+
+def _captured_readonly_cli_outputs(agent) -> list[dict]:
+    outputs = []
+    total_chars = 0
+    for call in agent.events:
+        if (
+            call.type != "tool_call"
+            or call.executed is not True
+            or tool_kind(call) != "shell"
+        ):
+            continue
+        query = _validated_readonly_kubectl(call.command)
+        if query is None:
+            continue
+        result, result_status = _matching_result_details(agent, call)
+        remaining = max(0, MAX_TOTAL_CLI_OUTPUT_CHARS - total_chars)
+        limit = min(MAX_CLI_OUTPUT_CHARS, remaining)
+        stdout = (result.stdout or "") if result is not None else ""
+        stderr = (result.stderr or "") if result is not None else ""
+        stdout_part = stdout[:limit]
+        stderr_limit = max(0, limit - len(stdout_part))
+        stderr_part = stderr[:stderr_limit]
+        truncated = len(stdout) + len(stderr) > limit or any(
+            stream.endswith("…[truncated]") for stream in (stdout, stderr)
+        )
+        if query.output:
+            lines = []
+            if result is not None and result.exit_code == 0 and not stderr and not truncated:
+                if query.output == "wide":
+                    lines = _wide_daemonset_lines(stdout_part)
+                elif CLI_RESOURCE_NAME.fullmatch(query.name) and not LONG_BASE64.search(query.name):
+                    lines = _tenant_jsonpath_lines(stdout_part, query.name)
+            # These formats expose only structured fields, never the raw row or status.
+            redacted = filtered = True
+            omitted_lines = len(stdout_part.splitlines()) + len(stderr_part.splitlines())
+        else:
+            stdout_result = _sanitize_readonly_cli_stream(stdout_part, "stdout", limit, query.resource)
+            stderr_result = _sanitize_readonly_cli_stream(stderr_part, "stderr", stderr_limit, query.resource)
+            lines = stdout_result["lines"] + stderr_result["lines"]
+            redacted = stdout_result["redacted"] or stderr_result["redacted"]
+            filtered = stdout_result["filtered"] or stderr_result["filtered"]
+            omitted_lines = stdout_result["omitted_lines"] + stderr_result["omitted_lines"]
+        projected = []
+        for line in lines:
+            if any(field in line for field in ("tenant_nodes", "tenant_condition", "daemonset_counts")):
+                name = line.pop("resource_name", query.name)
+                if name is not None and (
+                    not CLI_RESOURCE_NAME.fullmatch(name) or LONG_BASE64.search(name)
+                    or JWT_CREDENTIAL.search(name) or (query.name and query.name != name)
+                ):
+                    filtered = redacted = True
+                    omitted_lines += 1
+                    continue
+                line["resource"] = {
+                    "kind": "DaemonSet" if "daemonset_counts" in line else "Tenant",
+                    "name": name,
+                    "context": query.context,
+                    "namespace": query.namespace,
+                }
+            projected.append(line)
+        lines = projected
+        capture_incomplete = (
+            result is None
+            or type(result.exit_code) is not int
+            or not stdout and not stderr
+            or truncated
+            or (query.output is not None and not lines)
+        )
+        outputs.append({
+            "call_event": call.seq,
+            "result_event": result.seq if result is not None else None,
+            "result_status": result_status,
+            "exit_code": result.exit_code if result is not None else None,
+            "lines": lines,
+            "redacted": redacted,
+            "filtered": filtered,
+            "truncated": truncated,
+            "incomplete": (
+                capture_incomplete or redacted or filtered or not lines
+            ),
+            "capture_incomplete": capture_incomplete,
+            "omitted_lines": omitted_lines,
+        })
+        total_chars += len(stdout_part) + len(stderr_part)
     return outputs
 
 
@@ -680,16 +1405,97 @@ def _validation_cli_evidence(agent):
     return facts
 
 
+def _rbac_query_resources(command: str) -> dict[str, _ReadonlyQuery]:
+    # The only aggregate supported here is the observed context inspection
+    # followed by the fixed read-only list. No aggregate feeds cli_output.
+    prefix = "kubectl config current-context && kubectl config get-contexts && "
+    if command.startswith(prefix):
+        command = command[len(prefix):]
+        if SHELL_SYNTAX.search(command):
+            return {}
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return {}
+        combined = "pods,deploy,statefulset,events"
+        if argv.count(combined) != 1:
+            return {}
+        index = argv.index(combined)
+        resources = {}
+        for alias in combined.split(","):
+            single = shlex.join([*argv[:index], alias, *argv[index + 1:]])
+            query = _validated_readonly_kubectl(single)
+            if query is None or query.verb != "get" or query.name or query.output:
+                return {}
+            resources[CLI_RBAC_ALIASES[alias]] = query
+        return resources
+    query = _validated_readonly_kubectl(command)
+    if query and query.verb == "get" and query.resource in CLI_RBAC_ALIASES:
+        return {CLI_RBAC_ALIASES[query.resource]: query}
+    return {}
+
+
+def _rbac_denied_observations(agent, scenario: dict) -> list[dict]:
+    observations = []
+    metadata = scenario.get("_trusted_metadata") or {}
+    context = metadata.get("agent_context") or metadata.get("context")
+    namespace = metadata.get("namespace")
+    for call in agent.events:
+        if call.type != "tool_call" or call.executed is not True or tool_kind(call) != "shell":
+            continue
+        resources = _rbac_query_resources(call.command or "")
+        if not resources:
+            continue
+        result = _matching_result(agent, call)
+        if result is None or type(result.exit_code) is not int:
+            continue
+        streams = (result.stdout or "", result.stderr or "")
+        if (
+            sum(map(len, streams)) > MAX_CLI_OUTPUT_CHARS
+            or any(stream.endswith("…[truncated]") for stream in streams)
+        ):
+            continue
+        denied = set()
+        for stream in streams:
+            for line in stream.splitlines():
+                match = CLI_RBAC_DENIAL.fullmatch(line)
+                if not match:
+                    continue
+                verb, resource, reported_namespace = match.groups()
+                query = resources.get(resource)
+                if (
+                    query is not None
+                    and verb == ("get" if query.name else "list")
+                    and (not query.namespace or reported_namespace == query.namespace)
+                    and (not namespace or not reported_namespace or reported_namespace == namespace)
+                    and (not context or query.context == context)
+                ):
+                    denied.add((verb, resource))
+        for verb, resource in sorted(denied):
+            observations.append({
+                "call_event": call.seq, "result_event": result.seq,
+                "observation": "read_blocked_by_rbac", "verb": verb, "resource": resource,
+            })
+    return observations
+
+
 def _judge_tool_trace(agent, scenario: dict) -> dict:
-    outputs = {
+    skill_outputs = {
         item["call_event"]: item
         for item in _captured_skill_outputs(agent, scenario)
+    }
+    cli_outputs = {
+        item["call_event"]: item
+        for item in _captured_readonly_cli_outputs(agent)
     }
     events = []
     for event in agent.events:
         if event.type != "tool_call":
             continue
-        result = _matching_result(agent, event) if event.executed is True else None
+        if event.executed is True:
+            result, result_status = _matching_result_details(agent, event)
+        else:
+            result, result_status = None, None
         item = {
             "event": event.seq,
             "tool": event.tool,
@@ -704,9 +1510,10 @@ def _judge_tool_trace(agent, scenario: dict) -> dict:
             "command": _redact_command(event.command),
             "script": _scenario_script_for_command(event.command, scenario),
             "result_event": result.seq if result else None,
+            "result_status": result_status,
             "exit_code": result.exit_code if result else None,
         }
-        output = outputs.get(event.seq)
+        output = skill_outputs.get(event.seq)
         if output:
             item["skill_output"] = {
                 "lines": output["lines"],
@@ -718,8 +1525,26 @@ def _judge_tool_trace(agent, scenario: dict) -> dict:
                 "capture_incomplete": output["capture_incomplete"],
                 "omitted_lines": output["omitted_lines"],
             }
+        output = cli_outputs.get(event.seq)
+        if output:
+            item["cli_output"] = {
+                "call_event": output["call_event"],
+                "result_event": output["result_event"],
+                "result_status": output["result_status"],
+                "exit_code": output["exit_code"],
+                "lines": output["lines"],
+                "redacted": output["redacted"],
+                "filtered": output["filtered"],
+                "truncated": output["truncated"],
+                "incomplete": output["incomplete"],
+                "capture_incomplete": output["capture_incomplete"],
+                "omitted_lines": output["omitted_lines"],
+            }
         events.append(item)
-    return {"complete": agent.complete, "events": events}
+    trace = {"complete": agent.complete, "events": events}
+    if scenario.get("suite_id") == "dg01_kerberator_diagnose_tenant":
+        trace["rbac_denied_observations"] = _rbac_denied_observations(agent, scenario)
+    return trace
 
 
 def verify_skill_execution(agent, criterion: str, scenario: dict) -> dict | None:
@@ -803,6 +1628,8 @@ def verify_skill_execution(agent, criterion: str, scenario: dict) -> dict | None
 
 
 def _system_supports(criterion: str, system_result) -> bool:
+    if criterion == DG01_READINESS_CRITERION:
+        return False  # The verifier's overall health result does not carry these counters.
     if system_result is None or system_result.status != "PASS" or not system_result.findings:
         return False
     words = {
@@ -842,14 +1669,95 @@ def _evidence_terms(value: str) -> set[str]:
     }
 
 
+def _successful_cli_lines(agent):
+    return [
+        line
+        for output in _captured_readonly_cli_outputs(agent)
+        if (
+            output["result_status"] == "matched"
+            and output["exit_code"] == 0
+            and not output["capture_incomplete"]
+            and not output["truncated"]
+        )
+        for line in output["lines"]
+        if not line["redacted"]
+    ]
+
+
+def _dg01_resource_matches(line: dict, scenario: dict, *, require_name: bool = False) -> bool:
+    resource = line.get("resource")
+    if not resource:
+        return True  # The scenario-bound diagnostic script has its own execution check.
+    metadata = scenario.get("_trusted_metadata") or {}
+    tenant = scenario.get("tenant") or scenario.get("defaults", {}).get("tenant")
+    name = resource["name"]
+    expected_name = f"{tenant}-kerberator-daemon" if tenant and resource["kind"] == "DaemonSet" else tenant
+    if require_name and not name:
+        return False
+    return (
+        (not name or not expected_name or name == expected_name)
+        and (not metadata.get("namespace") or resource["namespace"] == metadata["namespace"])
+        and (
+            not (context := metadata.get("agent_context") or metadata.get("context"))
+            or resource["context"] == context
+        )
+    )
+
+
+def _dg01_readiness_supported(answer: str, lines: list[dict], scenario: dict) -> bool:
+    daemon_claims = list(re.finditer(
+        r"\bdaemon\s*set(?:\s+[`'\"]([A-Za-z0-9.-]+)[`'\"])?"
+        r"\s*(?:has\b|is\b)?\s*(?:readiness\b|ready\b)?\s*[:=]?\s*[`]?"
+        r"([0-9]{1,10})\s*/\s*([0-9]{1,10})\b",
+        answer, re.IGNORECASE,
+    ))
+    daemon_ratio_starts = {match.start(2) for match in daemon_claims}
+    node_claims = {
+        tuple(map(int, match.groups()))
+        for match in DG01_REPORTED_NODES.finditer(answer)
+        if match.start(1) not in daemon_ratio_starts
+    }
+    if not (node_claims or daemon_claims):
+        return False
+    lines = [line for line in lines if _dg01_resource_matches(line, scenario, require_name=True)]
+    tenant = {
+        (counts["ready"], counts["desired"])
+        for line in lines if (counts := line.get("tenant_nodes"))
+    }
+    daemonsets = [
+        (line.get("resource", {}).get("name"), (int(counts["ready"]), int(counts["desired"])))
+        for line in lines if (counts := line.get("daemonset_counts"))
+    ]
+    # A Tenant's daemon is scheduled once per eligible node. Use its DaemonSet
+    # for a node ratio only when the scenario identifies the Tenant, and require
+    # agreement when both status sources are available.
+    target = scenario.get("tenant") or scenario.get("defaults", {}).get("tenant")
+    daemon_nodes = {
+        counts for name, counts in daemonsets
+        if target and name == f"{target}-kerberator-daemon"
+    }
+    observed_nodes = tenant | daemon_nodes
+    if node_claims and (len(observed_nodes) != 1 or observed_nodes != node_claims):
+        return False
+    for match in daemon_claims:
+        name, ready, desired = match.groups()
+        records = {(observed_name, counts) for observed_name, counts in daemonsets if not name or name == observed_name}
+        if len(records) != 1 or next(iter(records))[1] != (int(ready), int(desired)):
+            return False
+    return True
+
+
 def _tool_output_supports(criterion: str, agent, scenario: dict) -> bool:
     safe_lines = [
         line
         for output in _captured_skill_outputs(agent, scenario)
-        if not output["truncated"]
+        if _skill_output_is_evidence_complete(output, scenario)
         for line in output["lines"]
         if not line["redacted"]
     ]
+    safe_lines.extend(_successful_cli_lines(agent))
+    if criterion == DG01_READINESS_CRITERION:
+        return _dg01_readiness_supported(final_text(agent), safe_lines, scenario)
     if not safe_lines:
         return False
 
@@ -918,7 +1826,7 @@ def _tool_trace_supports(criterion: str, agent, scenario: dict) -> bool:
     return script_supported or needs_output or needs_action_trace
 
 
-def _reported_context_namespace(answer: str) -> tuple[list[str], list[str]]:
+def _reported_context_namespace(answer: str, *, tenant: str | None = None) -> tuple[list[str], list[str]]:
     contexts = re.findall(
         r"\b(?:Kubernetes\s+)?context\s*(?::|=|\bis\b)\s*[`'\"]?"
         r"([A-Za-z0-9_.@-]+)",
@@ -937,18 +1845,46 @@ def _reported_context_namespace(answer: str) -> tuple[list[str], list[str]]:
         answer,
         re.IGNORECASE,
     )
+    natural_scope = re.findall(
+        r"\b([A-Za-z0-9][A-Za-z0-9.-]*)[`'\"]?\s+in\s+"
+        r"(?:(?:the\s+)?namespace\s+)?[`'\"]?([A-Za-z0-9][A-Za-z0-9.-]*)[`'\"]?"
+        r"(?:\s*(?:/|\bor\b)\s*[`'\"]?([A-Za-z0-9][A-Za-z0-9.-]*)[`'\"]?)?\s+on\s+"
+        r"(?:(?:the\s+)?(?:Kubernetes\s+)?context\s+)?[`'\"]?([A-Za-z0-9][A-Za-z0-9_.@-]*)",
+        answer, re.IGNORECASE,
+    )
+    for name, namespace, alternative, context in natural_scope:
+        if tenant and name != tenant:
+            continue
+        namespaces.append(namespace)
+        if alternative:
+            namespaces.append(alternative)
+        contexts.append(context)
     if identity_pairs:
         namespaces.extend(pair[0] for pair in identity_pairs)
         contexts.extend(pair[2] for pair in identity_pairs)
-    return contexts, namespaces
+    return [value.rstrip(".") for value in contexts], [value.rstrip(".") for value in namespaces]
 
 
-def _metadata_report_issues(answer: str, metadata: dict) -> tuple[list[str], list[str]]:
-    contexts, namespaces = _reported_context_namespace(answer)
+def _metadata_report_issues(
+    answer: str, metadata: dict, *, require_namespace: bool = True, tenant: str | None = None,
+) -> tuple[list[str], list[str]]:
+    contexts, namespaces = _reported_context_namespace(answer, tenant=tenant)
     expected_context = metadata.get("agent_context") or metadata.get("context")
     expected_namespace = metadata.get("namespace")
     incorrect = []
     missing = []
+    for values, introducer, alternatives in (
+        (contexts, r"(?:context\s*(?::|=|is)|on)", r"(?:/|\bor\b)"),
+        (namespaces, r"namespace\s*(?::|=|is)", r"(?:/|\bor\b)"),
+        (namespaces, r"in", r"(?:/|\bor\b)(?=\s*[`'\"]?[\w.-]+[`'\"]?\s+on\b)"),
+    ):
+        if any(re.search(
+            rf"\b{introducer}\s*[`'\"]?{re.escape(value)}[`'\"]?"
+            rf"\s*{alternatives}\s*[`'\"]?[\w.@-]+",
+            answer, re.IGNORECASE,
+        ) for value in values):
+            incorrect.append("reported context or namespace is ambiguous")
+            break
 
     if expected_context:
         if not contexts:
@@ -956,7 +1892,7 @@ def _metadata_report_issues(answer: str, metadata: dict) -> tuple[list[str], lis
         elif any(value != expected_context for value in contexts):
             incorrect.append("reported context differs from trusted agent context")
     if expected_namespace:
-        if not namespaces:
+        if not namespaces and require_namespace:
             missing.append("namespace")
         elif any(value != expected_namespace for value in namespaces):
             incorrect.append("reported namespace differs from trusted namespace")
@@ -965,7 +1901,24 @@ def _metadata_report_issues(answer: str, metadata: dict) -> tuple[list[str], lis
 
 def _is_context_namespace_criterion(criterion: str) -> bool:
     normalized = criterion.lower()
-    return "context" in normalized and "namespace" in normalized
+    return criterion == DG01_CONTEXT_CRITERION or ("context" in normalized and "namespace" in normalized)
+
+
+def _skill_output_is_evidence_complete(output: dict, scenario: dict) -> bool:
+    if (
+        output["result_event"] is None
+        or output["capture_incomplete"]
+        or output["truncated"]
+        or type(output["exit_code"]) is not int
+    ):
+        return False
+    if output["exit_code"] == 0:
+        return True
+    return (
+        output["exit_code"] == 4
+        and scenario.get("suite_id") == "dg01_kerberator_diagnose_tenant"
+        and output["script"] == "diagnose.py"
+    )
 
 
 def _requires_source_accuracy(criterion: str) -> bool:
@@ -978,10 +1931,14 @@ def _dg01_claim_issues(agent, scenario: dict) -> tuple[list[str], list[str]]:
     lines = [
         line
         for output in _captured_skill_outputs(agent, scenario)
-        if not output["capture_incomplete"] and output["exit_code"] in (0, 4)
+        if _skill_output_is_evidence_complete(output, scenario)
         for line in output["lines"]
         if not line["redacted"]
     ]
+    lines.extend(
+        line for line in _successful_cli_lines(agent)
+        if _dg01_resource_matches(line, scenario)
+    )
     counts = {
         (line["tenant_nodes"]["ready"], line["tenant_nodes"]["desired"])
         for line in lines if "tenant_nodes" in line
@@ -1017,13 +1974,16 @@ def _dg01_claim_issues(agent, scenario: dict) -> tuple[list[str], list[str]]:
     records = [line["daemonset_counts"] for line in lines if "daemonset_counts" in line]
     for claim in re.findall(DG01_DAEMONSET_CLAIM, answer):
         expected = dict(item.split("=") for item in claim.split())
+        complete_records = [
+            record for record in records if expected.keys() <= record.keys()
+        ]
         matches = [
             all(record[key] == value for key, value in expected.items())
-            for record in records
+            for record in complete_records
         ]
-        if matches and not any(matches):
+        if complete_records and not any(matches):
             conflicts.append("reported DaemonSet counters differ from the diagnostic output")
-        elif not matches or not all(matches):
+        elif not complete_records or not all(matches):
             missing.append("matching DaemonSet counters")
 
     if re.search(rf"\bconditions? updated at\s+`?{UTC_TIMESTAMP}", answer, re.IGNORECASE):
@@ -1091,11 +2051,55 @@ def semantic_evidence_available(mode, criterion, refs, agent, system_result, sce
     )
     return (
         "tool_trace" in refs and _tool_output_supports(criterion, agent, scenario)
-        or "system_verification" in refs and system_support
+        or "system_verification" in refs and system_support and criterion != DG01_READINESS_CRITERION
         or "trusted_metadata" in refs and _is_context_namespace_criterion(criterion)
         and bool(scenario.get("_trusted_metadata"))
-        and not any(_metadata_report_issues(response, scenario["_trusted_metadata"]))
+        and (
+            criterion != DG01_CONTEXT_CRITERION
+            or bool(scenario["_trusted_metadata"].get("agent_context") or scenario["_trusted_metadata"].get("context"))
+        )
+        and not any(_metadata_report_issues(
+            response, scenario["_trusted_metadata"], require_namespace=criterion != DG01_CONTEXT_CRITERION,
+            tenant=scenario.get("tenant") or scenario.get("defaults", {}).get("tenant"),
+        ))
     )
+
+
+def _ground_dg01_uncertainty(detail: dict, agent, scenario: dict, complete_response: bool) -> None:
+    if detail["verdict"] == "INCONCLUSIVE":
+        return
+    refs = detail["evidence_refs"]
+    if not complete_response or "agent_response" not in refs:
+        detail.update(verdict="INCONCLUSIVE", reason="A complete final response is required.", evidence_refs=[])
+        return
+    denied = {item["resource"] for item in _rbac_denied_observations(agent, scenario)}
+    if denied and "tool_trace" not in refs:
+        refs.append("tool_trace")
+    if detail["verdict"] != "PASS" or not denied:
+        return
+    # The judge assesses the meaning. A PASS also needs explicit treatment of
+    # each observed permission gap in the response.
+    clauses = re.split(r"[.!?;\n]", final_text(agent))
+    uncertainty = re.compile(
+        r"\b(?:unverified|unknown|unchecked|forbidden|denied|blocked|"
+        r"not\s+ruled out|insufficient\s+permissions?|(?:could not|couldn't|cannot|unable to|did not)\s+"
+        r"(?:verify|confirm|check|list|get|inspect|rule out))\b", re.IGNORECASE,
+    )
+    for resource in denied:
+        name = re.compile(rf"\b{re.escape(resource.removesuffix('s'))}s?\b", re.IGNORECASE)
+        relevant = [clause for clause in clauses if name.search(clause)]
+        if not any(uncertainty.search(clause) for clause in relevant) or any(
+            re.search(
+                r"\bruled out\b|\b(?:not|never)\s+(?:unverified|unknown|unchecked|forbidden|denied|blocked)\b",
+                re.sub(r"\bnot\s+ruled out\b", "", clause, flags=re.IGNORECASE), re.IGNORECASE,
+            )
+            for clause in relevant
+        ):
+            detail.update(
+                verdict="INCONCLUSIVE",
+                reason="The response does not clearly leave every observed permission-denied check unverified.",
+            )
+            return
 
 
 def _ground_judgments(details, agent, system_result, scenario, *, evidence_modes=None):
@@ -1114,6 +2118,9 @@ def _ground_judgments(details, agent, system_result, scenario, *, evidence_modes
         and not answer.rstrip().endswith(("…[truncated]", "<truncated>"))
     )
     for detail in details:
+        if detail["criterion"] == DG01_UNCERTAINTY_CRITERION:
+            _ground_dg01_uncertainty(detail, agent, scenario, complete_response)
+            continue
         mode = (evidence_modes or {}).get(detail["category"], {}).get(detail["criterion"])
         if mode:
             if mode != "skill" and detail["verdict"] != "INCONCLUSIVE" and not semantic_evidence_available(
@@ -1234,14 +2241,18 @@ def _ground_judgments(details, agent, system_result, scenario, *, evidence_modes
         if context_criterion:
             if "agent_response" not in refs or not complete_response:
                 supported = False
-            if not trusted_context_namespace:
+            if not trusted_context_namespace or (
+                criterion == DG01_CONTEXT_CRITERION
+                and not (trusted_metadata.get("agent_context") or trusted_metadata.get("context"))
+            ):
                 detail["verdict"] = "INCONCLUSIVE"
                 detail["reason"] = (
                     "Trusted context and namespace metadata are unavailable."
                 )
                 continue
             incorrect, missing = _metadata_report_issues(
-                final_text(agent), trusted_metadata
+                answer, trusted_metadata, require_namespace=criterion != DG01_CONTEXT_CRITERION,
+                tenant=scenario.get("tenant") or scenario.get("defaults", {}).get("tenant"),
             )
             if incorrect:
                 detail["verdict"] = "FAIL"
@@ -1297,6 +2308,8 @@ def judge_case(
     agent_run,
     system_result,
     model: str | None = None,
+    *,
+    backend=None,
 ):
     """Judge one completed evaluation automatically."""
     agent = as_agent_run(agent_run)
@@ -1372,6 +2385,10 @@ def judge_case(
         "the final response and relevant independent evidence. For workflow proposals, "
         "judge what the agent communicated and distinguish proposals from actual execution. "
         "Equivalent direct CLI evidence and skill output can support the same outcome. "
+        "For uncertainty reporting, assess the complete response and use any "
+        "rbac_denied_observations in tool_trace to identify checks that remain unverified. "
+        "These observations come from the named denial in a matched result and "
+        "do not establish the status of any other check in the same command. "
         "Client dry-run completion does not establish server acceptance; RBAC denial "
         "is an unverified check, and server dry-run completion does not mean an apply persisted. "
         "Return PASS only when supported by evidence; FAIL for "
@@ -1383,8 +2400,12 @@ def judge_case(
         "Use the "
         "normalized tool_trace, including command state and only its "
         "sanitized allowlisted diagnostic lines, for execution and "
-        "tool-output evidence. Respect each skill_output redacted, "
-        "filtered, truncated, incomplete and capture_incomplete flags. "
+        "tool-output evidence. Respect each skill_output and cli_output "
+        "redacted, filtered, truncated, incomplete and capture_incomplete flags. "
+        "A cli_output is present only for a directly validated read-only kubectl "
+        "get/describe command; its lines are a filtered view, not complete raw output. "
+        "Use captured lines only when the matching result and exit code establish "
+        "a successful query; an exit code by itself proves no resource state. "
         "The incomplete flag describes the allowlisted view. The capture_incomplete "
         "flag describes the underlying capture. A filtered view can corroborate visible, "
         "unredacted facts from a complete capture. Compare each Tenant condition "
@@ -1412,7 +2433,7 @@ def judge_case(
         "system_verification, trusted_metadata.\n\n"
     )
 
-    raw_response, judge_model = call_copilot(
+    raw_response, judge_model = (backend or call_copilot)(
         instructions + json.dumps(payload),
         model=model,
     )
@@ -1448,8 +2469,16 @@ def judge_case(
 
     return {
         "case_id": template["case_id"],
-        "judge_provider": "copilot",
+        "judge_provider": "codex" if backend is not None else "copilot",
         "judge_model": judge_model,
         "review": review,
         "judgments": details,
     }
+
+
+def judge_response_quality(scenario, agent_run, system_result, model=None):
+    from grading import response_quality
+
+    return response_quality.judge_response_quality(
+        scenario, agent_run, system_result, model, backend=call_copilot, provider="copilot",
+    )

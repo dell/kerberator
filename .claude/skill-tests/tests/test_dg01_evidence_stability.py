@@ -138,6 +138,47 @@ class DG01EvidenceStabilityTests(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(uncertainties, [])
 
+    def test_event_signed_age_and_occurrence_count_do_not_trigger_drift(self):
+        baseline = diagnostic_output()
+        for age in ("2s", "-1s"):
+            with self.subTest(age=age):
+                later = baseline.replace(
+                    "1m\tNormal\tScheduled\tPod/demo-kerberator-daemon-a\tx1\tScheduled",
+                    f"{age}\tNormal\tScheduled\tPod/demo-kerberator-daemon-a\tx24\tScheduled",
+                )
+                self.assertNotEqual(baseline, later)
+                self.assertEqual(
+                    verify.compare_health_evidence(self.evidence(baseline), self.evidence(later)),
+                    (False, []),
+                )
+
+    def test_event_signed_age_does_not_hide_changed_reason_object_or_message(self):
+        baseline = diagnostic_output()
+        original = "1m\tNormal\tScheduled\tPod/demo-kerberator-daemon-a\tx1\tScheduled"
+        for reason, obj, message in (
+            ("Failed", "Pod/demo-kerberator-daemon-a", "Scheduled"),
+            ("Scheduled", "Pod/other", "Scheduled"),
+            ("Scheduled", "Pod/demo-kerberator-daemon-a", "Changed message"),
+        ):
+            with self.subTest(reason=reason, object=obj, message=message):
+                later = baseline.replace(original, f"-1s\tNormal\t{reason}\t{obj}\tx24\t{message}")
+                self.assertNotEqual(baseline, later)
+                self.assert_changed(baseline, later)
+
+    def test_event_signed_age_does_not_hide_tenant_daemonset_or_pod_drift(self):
+        baseline = diagnostic_output()
+        for changes in (
+            {"tenant_ready": "False"},
+            {"daemonset_ready": 1},
+            {"pod_ready": "False"},
+        ):
+            with self.subTest(changes=changes):
+                later = diagnostic_output(**changes).replace(
+                    "1m\tNormal\tScheduled", "-1s\tNormal\tScheduled",
+                )
+                self.assertIn("-1s\tNormal\tScheduled", later)
+                self.assert_changed(baseline, later)
+
     def test_explicit_timestamp_labels_preserve_health_comparison(self):
         baseline = diagnostic_output()
         labeled = baseline.replace("(since ", "(last condition transition: ")

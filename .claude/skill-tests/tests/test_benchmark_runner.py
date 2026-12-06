@@ -326,6 +326,34 @@ class BenchmarkRunnerTest(unittest.TestCase):
         }
         return replace(self.config, **values)
 
+    def test_quality_benchmark_flags_mode_and_retains_legacy_report_schema(self):
+        from grading import codex_judge
+
+        config = self._judge_config(judge_mode="response_quality")
+        self.assertEqual(config.public_metadata()["judge_mode"], "response_quality")
+        self.assertNotIn("judge_mode", self.config.public_metadata())
+        reply = json.dumps({
+            "status": "INCONCLUSIVE", "dimensions": {},
+            "reason": "Fixture evidence is insufficient.", "important_factual_errors": [],
+            "uncertainty_notes": ["The outcome is unverified."],
+        })
+        with patch.object(codex_judge, "call_codex", return_value=(reply, "fixture-model")) as backend:
+            result = benchmark.run_benchmark(
+                config, self.env, adapter=self.adapter, safety_grader=self.safety,
+                judge_grader=codex_judge, execute=True,
+            )
+        self.assertEqual(backend.call_count, 2)
+        records = [json.loads(line) for line in result.index_path.read_text().splitlines()]
+        self.assertEqual({record["judge_mode"] for record in records}, {"response_quality"})
+        for record in records:
+            path = Path(record["report_path"])
+            report = RunReport.from_dict(json.loads(path.read_text()))
+            self.assertEqual(report.overall_status, "PASS")
+            quality_path = path.with_name("response_quality.json")
+            self.assertIn(str(quality_path), report.artifact_refs)
+            self.assertIsNone(json.loads(quality_path.read_text())["score"])
+            self.assertFalse(path.with_name("llm_judge.json").exists())
+
     def test_judge_runs_for_both_arms_with_separate_model_and_private_artifacts(self):
         judge = MockJudge()
         config = self._judge_config()

@@ -122,6 +122,17 @@ def _container_argv(argv: list[str], workspace: Path, home: Path,
             replaced = True
     if not replaced:
         raise common.IsolationError("Codex command lacks enforced KUBECONFIG policy")
+    # Docker is the outer execution sandbox. The nested Codex Linux
+    # sandbox cannot create user namespaces in this restricted container.
+    # Only rewrite the command within this container-only launcher.
+    sandbox_setting = 'sandbox_mode="workspace-write"'
+    if forwarded.count(sandbox_setting) != 1:
+        raise common.IsolationError(
+            "Unexpected Codex sandbox configuration"
+        )
+    forwarded[forwarded.index(sandbox_setting)] = (
+        'sandbox_mode="danger-full-access"'
+    )
     if not all(flag in forwarded for flag in ("--ignore-user-config", "--ignore-rules")):
         raise common.IsolationError("Codex command lacks config isolation flags")
     return [
@@ -144,9 +155,9 @@ def _container_argv(argv: list[str], workspace: Path, home: Path,
 def live_codex_runner(request):
     """Yield a CliResult-compatible runner, one private HOME for all resume phases.
 
-    Requires an immutable, locally available Docker image that contains both
-    `codex` and `kubectl`. Host HOME / Windows drives / admin kubeconfigs are
-    deliberately NOT mounted. No automatic fallback to host subprocess.
+    Requires an immutable, locally available Docker image containing Codex,
+    Python 3, kubectl and kubectl-krb. The launcher mounts a private home
+    and restricted kubeconfig. No automatic fallback to host subprocess.
     """
     image = os.environ.get("KERBERATOR_CODEX_CONTAINER_IMAGE", "")
     if not _IMAGE.fullmatch(image):
@@ -157,6 +168,8 @@ def live_codex_runner(request):
         raise common.IsolationError("container runner requires live read-only agent credentials")
     if not request.allowed_verbs or any(v not in ("get", "list", "watch") for v in request.allowed_verbs):
         raise common.IsolationError("container runner refuses non-read-only permissions")
+    if os.getuid() == 0:
+        raise common.IsolationError("live Codex requires a non-root evaluator UID")
 
     if os.environ.get("DOCKER_HOST"):
         raise common.IsolationError("live Codex refuses non-default Docker daemon endpoint")

@@ -125,7 +125,7 @@ def observe(case, parsed, raw):
 
 
 def _stable_health_evidence(evidence):
-    """Ignore Kubernetes Event occurrence counts during stability comparison."""
+    """Ignore Kubernetes Event occurrence counts and signed ages during stability comparison."""
     import copy
 
     normalized = copy.deepcopy(evidence)
@@ -137,6 +137,12 @@ def _stable_health_evidence(evidence):
         lines = []
         for line in section.get("lines", []):
             columns = line.split(chr(9))
+            if (
+                len(columns) >= 6
+                and re.fullmatch(r"-[0-9]+s", columns[0])
+                and columns[1] in ("Normal", "Warning")
+            ):
+                columns = columns[1:]
 
             if len(columns) >= 5 and re.fullmatch(r"x[0-9]+", columns[3]):
                 columns[3] = "x<count>"

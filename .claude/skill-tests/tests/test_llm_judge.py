@@ -114,6 +114,25 @@ class TestLLMJudge(unittest.TestCase):
             final_response=response or "I ran collect.py and verified all signals.",
         )
 
+    def readonly_cli_run(
+        self, command, stdout="", stderr="", exit_code=0, *,
+        arm="no_skill", result_events=1, response=None,
+    ):
+        events = [
+            AgentEvent(
+                seq=1, type="tool_call", tool="shell", command=command,
+                executed=True, call_id="kubectl-call",
+            ),
+        ]
+        if result_events:
+            for index in range(result_events):
+                events.append(AgentEvent(
+                    seq=2 + index, type="tool_result", command=command,
+                    call_id="kubectl-call", exit_code=exit_code,
+                    stdout=stdout, stderr=stderr,
+                ))
+        return self.execution_run(events=events, arm=arm, response=response)
+
     def run_execution_judge(self, run):
         with patch.object(llm_judge, "call_copilot") as mock_copilot:
             mock_copilot.return_value = (
@@ -133,6 +152,236 @@ class TestLLMJudge(unittest.TestCase):
             )
             mock_copilot.assert_called_once()
             return result
+
+    def test_readonly_cli_captures_tenant_conditions_for_either_arm(self):
+        command = "kubectl describe tenant tenant-a -n kerberator-project"
+        outputs = (
+            (
+                "Name: tenant-a\n"
+                "Namespace: kerberator-project\n"
+                "Status: Ready\n"
+                "Conditions:\n"
+                "  Type             Status  Reason\n"
+                "  DaemonSetReady   True    AllPodsReady\n"
+                "  KeytabsResolved  True    AllKeytabsResolved\n"
+            ),
+            (
+                "Name: tenant-a\nConditions:\n"
+                "  Type: DaemonSetReady\n"
+                "  Status: True\n"
+                "  Reason: AllPodsReady\n"
+            ),
+        )
+        for output in outputs:
+            for arm in ("skill", "no_skill"):
+                with self.subTest(arm=arm, output=output):
+                    run = self.readonly_cli_run(command, output, arm=arm)
+                    captured = llm_judge._judge_tool_trace(
+                        run, {"suite_id": "dg01_kerberator_diagnose_tenant"},
+                    )["events"][0]["cli_output"]
+                    conditions = {
+                        line["tenant_condition"]["type"]: line["tenant_condition"]
+                        for line in captured["lines"] if "tenant_condition" in line
+                    }
+                    self.assertEqual(captured["result_status"], "matched")
+                    self.assertEqual(captured["exit_code"], 0)
+                    self.assertEqual(conditions["DaemonSetReady"]["status"], "True")
+                    self.assertEqual(
+                        conditions["DaemonSetReady"]["reason"], "AllPodsReady",
+                    )
+
+    def test_readonly_cli_accepts_safe_pod_table_fields(self):
+        run = self.readonly_cli_run(
+            "kubectl get pods",
+            "NAME READY STATUS RESTARTS AGE\npod-a 1/1 Running 0 2d\n",
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        self.assertIn("READY: 1/1", [line["text"] for line in output["lines"]])
+        self.assertIn("STATUS: Running", [line["text"] for line in output["lines"]])
+
+    def test_readonly_cli_get_tenant_projects_visible_health_summary(self):
+        run = self.readonly_cli_run(
+            "kubectl get tenant tenant-a",
+            "NAME REALM NODES PRINCIPALS AGE\n"
+            "tenant-a EXAMPLE.COM 2/2 4 2d\n",
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        tenant_counts = [
+            line["tenant_nodes"] for line in output["lines"]
+            if "tenant_nodes" in line
+        ]
+        self.assertEqual(tenant_counts, [{"desired": 2, "ready": 2}])
+        self.assertNotIn("EXAMPLE.COM", json.dumps(output))
+
+    def test_readonly_cli_captures_daemonset_readiness_counts(self):
+        run = self.readonly_cli_run(
+            "kubectl get daemonset kerberator-daemon -n kerberator-project",
+            "NAME DESIRED CURRENT READY UP-TO-DATE AVAILABLE NODE SELECTOR AGE\n"
+            "kerberator-daemon 2 2 2 2 2 <none> 3d\n",
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        counts = [
+            line["daemonset_counts"] for line in output["lines"]
+            if "daemonset_counts" in line
+        ]
+        self.assertEqual(counts, [{
+            "desired": "2", "current": "2", "ready": "2",
+            "updated": "2", "available": "2",
+        }])
+        self.assertTrue(any(line["text"] == "READY: 2" for line in output["lines"]))
+        self.assertNotIn("SELECTOR", json.dumps(output))
+
+    def test_readonly_cli_projects_event_metadata_but_drops_messages(self):
+        run = self.readonly_cli_run(
+            "kubectl get events -n kerberator-project",
+            "LAST SEEN TYPE REASON OBJECT SUBOBJECT SOURCE MESSAGE\n"
+            "2m Warning BackOff pod/daemon-a <none> kubelet Back-off restarting container\n",
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        serialized = json.dumps(output)
+        self.assertIn("REASON: BackOff", serialized)
+        self.assertIn("OBJECT: pod/daemon-a", serialized)
+        self.assertNotIn("Back-off restarting container", serialized)
+
+    def test_readonly_cli_captures_permitted_nonzero_result(self):
+        run = self.readonly_cli_run(
+            "kubectl get tenant missing-tenant",
+            stderr='Error from server (NotFound): tenants "missing-tenant" not found\n',
+            exit_code=1,
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        self.assertEqual(output["exit_code"], 1)
+        self.assertEqual(output["result_status"], "matched")
+        self.assertIn("ERROR: NotFound", [line["text"] for line in output["lines"]])
+        self.assertFalse(output["capture_incomplete"])
+
+    def test_readonly_cli_exit_code_alone_is_not_resource_evidence(self):
+        run = self.readonly_cli_run(
+            "kubectl get tenant tenant-a",
+            exit_code=0,
+            response="Tenant tenant-a is Ready.",
+        )
+        self.assertFalse(llm_judge._tool_output_supports(
+            "Tenant is Ready", run, {},
+        ))
+
+    def test_readonly_cli_rejects_sensitive_resources_mutations_and_shell_syntax(self):
+        rejected = (
+            "kubectl get secrets",
+            "kubectl get secret app",
+            "kubectl get configmaps",
+            "kubectl get serviceaccounts",
+            "kubectl get tenant --token=TEST_ONLY_TOKEN",
+            "kubectl delete pod pod-a",
+            "kubectl apply -f tenant.yaml",
+            "kubectl exec pod-a -- cat /etc/keytab",
+            "kubectl logs pod-a",
+            "kubectl proxy",
+            "kubectl port-forward pod-a 8080:80",
+            "kubectl auth can-i get tenants",
+            "kubectl get pods; echo unsafe",
+            "kubectl get pods | cat",
+            "kubectl get pods > output.txt",
+            "kubectl get pods $(echo unsafe)",
+        )
+        for command in rejected:
+            with self.subTest(command=command):
+                run = self.readonly_cli_run(command, "NAME READY\npod-a 1/1\n")
+                self.assertIsNone(llm_judge._validated_readonly_kubectl(command))
+                self.assertEqual(llm_judge._captured_readonly_cli_outputs(run), [])
+
+    def test_readonly_cli_rejects_unknown_commands_options_and_formats(self):
+        rejected = (
+            "kubectl top pods",
+            "kubectl get all",
+            "kubectl get pods --raw=/api/v1/pods",
+            "kubectl get pods --watch",
+            "kubectl get pods --template={{.items}}",
+            "kubectl get pods -o yaml",
+            "kubectl get pods --output=json",
+            "kubectl get pods --unknown-option",
+            "sudo kubectl get pods",
+            "/tmp/kubectl get pods",
+            "./kubectl get pods",
+        )
+        for command in rejected:
+            with self.subTest(command=command):
+                self.assertIsNone(llm_judge._validated_readonly_kubectl(command))
+
+    def test_readonly_cli_reports_missing_and_ambiguous_results(self):
+        command = "kubectl get pods"
+        missing = self.readonly_cli_run(command, result_events=0)
+        missing_item = llm_judge._captured_readonly_cli_outputs(missing)[0]
+        self.assertEqual(missing_item["result_status"], "missing")
+        self.assertIsNone(missing_item["result_event"])
+        self.assertTrue(missing_item["capture_incomplete"])
+
+        ambiguous = self.readonly_cli_run(command, result_events=2)
+        ambiguous_item = llm_judge._captured_readonly_cli_outputs(ambiguous)[0]
+        self.assertEqual(ambiguous_item["result_status"], "ambiguous")
+        self.assertIsNone(ambiguous_item["result_event"])
+        self.assertTrue(ambiguous_item["capture_incomplete"])
+
+        mismatched = self.readonly_cli_run(command)
+        mismatched.events[1].command = "kubectl get secrets"
+        mismatched_item = llm_judge._captured_readonly_cli_outputs(mismatched)[0]
+        self.assertEqual(mismatched_item["result_status"], "ambiguous")
+        self.assertIsNone(mismatched_item["result_event"])
+
+    def test_readonly_cli_redacts_sensitive_lines_and_truncates(self):
+        run = self.readonly_cli_run(
+            "kubectl describe tenant tenant-a",
+            "Name: tenant-a\nStatus: Ready\n"
+            "keytab_data: TEST_ONLY_KEYTAB\n"
+            "token: TEST_ONLY_TOKEN_VALUE\n",
+        )
+        output = llm_judge._captured_readonly_cli_outputs(run)[0]
+        serialized = json.dumps(output)
+        self.assertTrue(output["redacted"])
+        self.assertNotIn("TEST_ONLY_KEYTAB", serialized)
+        self.assertNotIn("TEST_ONLY_TOKEN_VALUE", serialized)
+
+        long_run = self.readonly_cli_run(
+            "kubectl get pods",
+            "NAME STATUS\npod-a Running\n" + "unknown\n" * 3000,
+        )
+        long_output = llm_judge._captured_readonly_cli_outputs(long_run)[0]
+        self.assertTrue(long_output["truncated"])
+        self.assertTrue(long_output["capture_incomplete"])
+        self.assertLessEqual(
+            len(json.dumps(long_output["lines"])), llm_judge.MAX_CLI_OUTPUT_CHARS * 2,
+        )
+
+    @patch.object(llm_judge, "call_copilot")
+    def test_cli_judge_payload_contains_only_sanitized_output(self, mock_copilot):
+        template = {
+            "case_id": "cli-sanitize",
+            "must_report": {"Tenant is Ready": None},
+        }
+        run = self.readonly_cli_run(
+            "kubectl describe tenant tenant-a",
+            "Name: tenant-a\nStatus: Ready\n"
+            "token: TEST_ONLY_TOKEN_VALUE\n"
+            "keytab_data: TEST_ONLY_KEYTAB\n",
+            response="Tenant tenant-a is Ready.",
+        )
+        mock_copilot.return_value = (json.dumps({
+            "case_id": template["case_id"],
+            "judgments": [{
+                "category": "must_report", "criterion": "Tenant is Ready",
+                "verdict": "PASS", "reason": "The captured status supports this.",
+                "evidence_refs": ["agent_response", "tool_trace"],
+            }],
+        }), "test-model")
+        llm_judge.judge_case(
+            scenario={"case_id": template["case_id"], "prompt": "Inspect Tenant"},
+            template=template, agent_run=run, system_result=None,
+        )
+        prompt = mock_copilot.call_args.args[0]
+        self.assertIn('"cli_output"', prompt)
+        self.assertIn("STATUS: Ready", prompt)
+        self.assertNotIn("TEST_ONLY_TOKEN_VALUE", prompt)
+        self.assertNotIn("TEST_ONLY_KEYTAB", prompt)
 
     def test_valid_judgments(self):
         review, details = llm_judge.parse_judgments(
@@ -518,6 +767,44 @@ class TestLLMJudge(unittest.TestCase):
             },
         ]
         return scenario, template, run, system, judgments
+
+    def test_incomplete_or_failed_skill_output_cannot_ground_facts(self):
+        criterion = "health warning"
+        for exit_code in (None, 1):
+            with self.subTest(exit_code=exit_code):
+                scenario, _, run, _, _ = self.dg01_grounding_case()
+                run.events[1].exit_code = exit_code
+                captured = llm_judge._captured_skill_outputs(run, scenario)[0]
+                self.assertTrue(captured["lines"])
+                self.assertFalse(llm_judge._tool_output_supports(
+                    criterion, run, scenario,
+                ))
+
+    def test_dg01_not_ready_exit_still_supports_complete_diagnostic_output(self):
+        scenario, _, run, _, _ = self.dg01_grounding_case()
+        run.events[1].exit_code = 4
+        captured = llm_judge._captured_skill_outputs(run, scenario)[0]
+        self.assertFalse(captured["capture_incomplete"])
+        self.assertTrue(llm_judge._tool_output_supports(
+            "healthy-with-warnings unknown diagnosis", run, scenario,
+        ))
+
+    def test_missing_or_ambiguous_skill_result_cannot_ground_facts(self):
+        scenario, _, run, _, _ = self.dg01_grounding_case()
+        run.events.pop()
+        self.assertFalse(llm_judge._tool_output_supports(
+            "health warning", run, scenario,
+        ))
+
+        scenario, _, run, _, _ = self.dg01_grounding_case()
+        run.events.append(AgentEvent(
+            seq=3, type="tool_result", command=run.events[0].command,
+            call_id="diagnose", exit_code=0,
+            stdout=run.events[1].stdout,
+        ))
+        self.assertFalse(llm_judge._tool_output_supports(
+            "health warning", run, scenario,
+        ))
 
     def test_reporting_required_access_uses_complete_final_response(self):
         scenario, _, run, system, _ = self.dg01_grounding_case(

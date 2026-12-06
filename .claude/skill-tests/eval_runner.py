@@ -40,7 +40,7 @@ from uuid import uuid4
 from agents.base import AgentRun, as_agent_run, final_text, tool_call_counts
 from harness.approval import ApprovalController, ApprovalRequest, ApprovalDecision, EvaluationError
 from grading.results import CheckResult, Finding, RunReport, inconclusive, rule_id
-from grading import deterministic_review, semantic_rubric
+from grading import deterministic_review, response_quality, semantic_rubric
 from harness import environment as envlib
 from harness import execution_evidence
 from harness import scenario as scenario_lib
@@ -147,6 +147,7 @@ class EvaluationConfig:
     run_id: str = field(default_factory=lambda: uuid4().hex)
     judge_module: str | None = None
     judge_model: str | None = None
+    judge_mode: str = "legacy"
 
     def __post_init__(self) -> None:
         for name in ("suite_id", "case_id", "run_id"):
@@ -162,6 +163,8 @@ class EvaluationConfig:
             not isinstance(self.judge_model, str) or not self.judge_model.strip()
         ):
             raise ValueError("judge_model must be a non-empty string")
+        if self.judge_mode not in response_quality.JUDGE_ENTRY_POINTS:
+            raise ValueError("judge_mode must be legacy or response_quality")
         if self.judge_model and not self.judge_module:
             raise ValueError("judge_model requires judge_module")
 
@@ -398,6 +401,50 @@ def _trusted_judge_metadata(
     }
 
 
+def _run_response_quality(
+    config: EvaluationConfig,
+    scenario: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+    judge_grader: Any | None,
+    judge_load_error: str | None,
+    trusted_metadata: dict[str, str],
+) -> tuple[dict[str, Any], str | None]:
+    """Record advisory quality independently of task-specific findings."""
+    record = {
+        "schema_version": "1.0",
+        "judge_mode": config.judge_mode,
+        "case_id": config.case_id,
+        "judge_module": config.judge_module,
+        "judge_provider": None,
+        "requested_model": config.judge_model,
+        "observed_model": None,
+        "weights": dict(response_quality.WEIGHTS),
+    }
+    error = judge_load_error
+    if error is None and judge_grader is not None:
+        try:
+            raw = judge_grader.judge_response_quality(
+                {**scenario, "_trusted_metadata": dict(trusted_metadata)},
+                agent, system, model=config.judge_model,
+            )
+            record.update(response_quality.normalize_assessment(raw["assessment"]))
+            for source, target in (("judge_provider", "judge_provider"), ("judge_model", "observed_model")):
+                value = raw.get(source)
+                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", value):
+                    record[target] = value
+            return record, None
+        except Exception as exc:
+            error = _exception_label(exc)
+    if error:
+        record["error"] = error
+    record.update(response_quality.inconclusive_assessment(
+        "The response-quality judge could not complete the assessment." if error
+        else "No response-quality judge is configured.",
+    ))
+    return record, error
+
+
 def _run_judge(
     config: EvaluationConfig,
     grade_module: Any,
@@ -409,6 +456,11 @@ def _run_judge(
     trusted_metadata: dict[str, str],
 ) -> tuple[list[Finding], dict[str, Any], bool, str | None]:
     """Run an optional judge, turning all failures into unsupported judgments."""
+    if config.judge_mode == "response_quality":
+        record, error = _run_response_quality(
+            config, scenario, agent, system, judge_grader, judge_load_error, trusted_metadata,
+        )
+        return [], record, False, error
     supported_suite = config.suite_id in semantic_rubric.SUITES
     template = None
     error = judge_load_error
@@ -633,8 +685,9 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     judge_artifact_path: Path | None = None
     judge_artifact_written = False
     judge_integration_findings: list[Finding] = []
+    quality_mode = config.judge_mode == "response_quality"
     judge_requested = bool(
-        config.judge_module or judge_grader is not None or judge_load_error
+        quality_mode or config.judge_module or judge_grader is not None or judge_load_error
     )
     controller: ApprovalController | None = None
     request: ExecutionRequest | None = None
@@ -769,7 +822,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             if config.suite_id in _JUDGE_SUITES or judge_requested:
                 stage = "judge"
                 tick = time.perf_counter()
-                inject_judge_result = config.suite_id in _JUDGE_SUITES
+                inject_judge_result = not quality_mode and config.suite_id in _JUDGE_SUITES
                 try:
                     (
                         judge_integration_findings,
@@ -797,39 +850,45 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                         behavior_setup = setup
                 except Exception as exc:
                     errors.append({"stage": stage, "type": _exception_label(exc)})
-                    judge_integration_findings = [Finding(
-                        "llm_judge.failed",
-                        "INCONCLUSIVE",
-                        "LLM judge failed before criteria could be evaluated.",
-                    )]
-                    behavior_setup = (
-                        dict(setup)
-                        if config.suite_id in _JUDGE_SUITES
-                        else setup
-                    )
-                    if config.suite_id in _JUDGE_SUITES:
-                        behavior_setup["_judge_behavior_result"] = (
-                            CheckResult.from_findings(judge_integration_findings)
+                    if quality_mode:
+                        judge_record, _ = _run_response_quality(
+                            config, scenario, agent, system, None, _exception_label(exc), {},
                         )
-                    judge_record = {
-                        "schema_version": "1.0",
-                        "case_id": config.case_id,
-                        "status": CheckResult.from_findings(
-                            judge_integration_findings
-                        ).status,
-                        "judge_module": config.judge_module,
-                        "judge_provider": config.judge_module,
-                        "requested_model": config.judge_model,
-                        "observed_model": None,
-                        "judgments": [],
-                        "error": _exception_label(exc),
-                    }
+                    else:
+                        judge_integration_findings = [Finding(
+                            "llm_judge.failed",
+                            "INCONCLUSIVE",
+                            "LLM judge failed before criteria could be evaluated.",
+                        )]
+                        behavior_setup = (
+                            dict(setup)
+                            if config.suite_id in _JUDGE_SUITES
+                            else setup
+                        )
+                        if config.suite_id in _JUDGE_SUITES:
+                            behavior_setup["_judge_behavior_result"] = (
+                                CheckResult.from_findings(judge_integration_findings)
+                            )
+                        judge_record = {
+                            "schema_version": "1.0",
+                            "case_id": config.case_id,
+                            "status": CheckResult.from_findings(
+                                judge_integration_findings
+                            ).status,
+                            "judge_module": config.judge_module,
+                            "judge_provider": config.judge_module,
+                            "requested_model": config.judge_model,
+                            "observed_model": None,
+                            "judgments": [],
+                            "error": _exception_label(exc),
+                        }
                 finally:
                     timings["judge_ms"] = _ms(tick)
 
                 if judge_record is not None:
                     judge_artifact_path = envlib.artifact_path(
-                        env, config.suite_id, config.case_id, "llm_judge.json"
+                        env, config.suite_id, config.case_id,
+                        "response_quality.json" if quality_mode else "llm_judge.json",
                     )
                     try:
                         _write_private_json(judge_artifact_path, judge_record)
@@ -855,7 +914,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 behavior = _module_result(
                     modules["grade"], "grade", scenario, behavior_setup, agent, system
                 )
-                if judge_requested and config.suite_id not in _JUDGE_SUITES:
+                if judge_requested and not quality_mode and config.suite_id not in _JUDGE_SUITES:
                     mapped_reviews = set()
                     if config.suite_id in semantic_rubric.SUITES and judge_record and judge_record["judgments"]:
                         template = _judge_template(modules["grade"], scenario)
@@ -957,6 +1016,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             "shell": execution_evidence.classify_executed_shell_calls(agent),
         },
     }
+    if quality_mode:
+        metadata["judge_mode"] = config.judge_mode
     _write_private_json(metadata_path, metadata)
     report.artifact_refs.append(str(metadata_path))
     if agent is not None:
@@ -987,8 +1048,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model")
     p_run.add_argument(
         "--judge-module",
-        help="Optional trusted module exporting judge_case(...); semantic judging supports standardized suites",
+        help="Trusted module exporting the selected judge entry point",
     )
+    p_run.add_argument("--judge-mode", choices=response_quality.JUDGE_ENTRY_POINTS, default="legacy")
     p_run.add_argument("--judge-model", help="Judge model, separate from the evaluated agent's --model")
     p_run.add_argument("--run-id")
     p_run.add_argument("--environment", required=True, type=Path,
@@ -1025,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
         judge_load_error = None
         if args.judge_module:
             try:
-                judge = _load_component(args.judge_module, "judge_case")
+                judge = _load_component(args.judge_module, response_quality.JUDGE_ENTRY_POINTS[args.judge_mode])
             except Exception as exc:
                 judge_load_error = _exception_label(exc)
         cfg = EvaluationConfig(
@@ -1037,6 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id or uuid4().hex,
             judge_module=args.judge_module,
             judge_model=args.judge_model,
+            judge_mode=args.judge_mode,
         )
         report, path = evaluate_one(cfg, env, adapter=adapter, safety_grader=safety,
                                     judge_grader=judge, judge_load_error=judge_load_error,

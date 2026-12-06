@@ -1,0 +1,8 @@
+# Only the files needed to build the plugin enter the build context.
+**
+!go.mod
+!go.sum
+!cli/kubectl-krb/**
+!operator/api/v1alpha1/**
+!shared/events/**
+!shared/version/**

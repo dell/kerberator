@@ -28,6 +28,7 @@ from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from eval_runner import EvaluationConfig, evaluate_one
+from grading.response_quality import JUDGE_ENTRY_POINTS
 from grading.results import RunReport
 from harness import environment as envlib
 
@@ -57,6 +58,7 @@ class BenchmarkConfig:
     max_trials: int = 60              # explicit limit against accidental mass runs
     judge_module: str | None = None
     judge_model: str | None = None
+    judge_mode: str = "legacy"
 
     def __post_init__(self) -> None:
         _safe_id(self.benchmark_id, "benchmark_id")
@@ -72,6 +74,8 @@ class BenchmarkConfig:
             not isinstance(self.judge_model, str) or not self.judge_model.strip()
         ):
             raise ValueError("judge_model must be a nonempty string or None")
+        if self.judge_mode not in JUDGE_ENTRY_POINTS:
+            raise ValueError("judge_mode must be legacy or response_quality")
         if self.judge_model and not self.judge_module:
             raise ValueError("judge_model requires judge_module")
         if self.execution_mode not in _MODES:
@@ -130,6 +134,7 @@ class BenchmarkConfig:
             "model": self.model,
             "judge_module": self.judge_module,
             "judge_model": self.judge_model,
+            **({"judge_mode": self.judge_mode} if self.judge_mode != "legacy" else {}),
             "arms": list(self.arms),
             "trials_per_arm": self.trials_per_arm,
             "execution_mode": self.execution_mode,
@@ -369,6 +374,8 @@ def run_benchmark(
                 "classification": "infrastructure_error",
                 "report_path": None,
             }
+            if config.judge_mode != "legacy":
+                record["judge_mode"] = config.judge_mode
             try:
                 with tempfile.TemporaryDirectory(
                     prefix=f"kerberator-{run_id}-"
@@ -396,6 +403,7 @@ def run_benchmark(
                         arm=arm, model=config.model, run_id=run_id,
                         judge_module=config.judge_module,
                         judge_model=config.judge_model,
+                        judge_mode=config.judge_mode,
                     )
                     report, path = evaluate_one(
                         run_config, trial_env, adapter=adapter,
@@ -463,7 +471,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", type=Path, help="Private evaluator environment JSON")
     parser.add_argument("--adapter-module", help="Trusted module containing run_agent")
     parser.add_argument("--safety-module", help="Trusted module containing grade_safety")
-    parser.add_argument("--judge-module", help="Trusted module containing judge_case")
+    parser.add_argument("--judge-module", help="Trusted module exporting the selected judge entry point")
+    parser.add_argument("--judge-mode", choices=JUDGE_ENTRY_POINTS)
     parser.add_argument("--judge-model", help="Judge model, separate from benchmark agent model")
     parser.add_argument("--timing-module", help="Module containing collect_timing")
     parser.add_argument("--human-module", help="Module containing summarize_human_effort")
@@ -473,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
         config_data = json.loads(args.config.read_text(encoding="utf-8"))
         if args.judge_module is not None:
             config_data["judge_module"] = args.judge_module
+        if args.judge_mode is not None:
+            config_data["judge_mode"] = args.judge_mode
         if args.judge_model is not None:
             config_data["judge_model"] = args.judge_model
         config = BenchmarkConfig.from_dict(config_data)
@@ -488,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             judge_load_error = None
             if config.judge_module:
                 try:
-                    judge = _load_module(config.judge_module, "judge_case")
+                    judge = _load_module(config.judge_module, JUDGE_ENTRY_POINTS[config.judge_mode])
                 except Exception as exc:
                     judge_load_error = type(exc).__name__
             result = run_benchmark(

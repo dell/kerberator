@@ -164,6 +164,66 @@ Shared behaviour lives in `agents/adapter_common.py`:
 - **Overrides.** Set `KERBERATOR_CLAUDE_BIN`, `KERBERATOR_COPILOT_BIN` or
   `KERBERATOR_CODEX_BIN` to use a CLI that isn't on `PATH`.
 
+#### Codex benchmark image
+
+Both arms use the same image with Codex, Python 3, kubectl, and the
+`kubectl-krb` plugin. Build from the repository root with BuildKit. The
+build context is restricted to the Go manifests and plugin dependencies.
+The image receives just the built plugin and checksum-verified kubectl from
+the toolchain stage. Skill files are staged separately into the skill
+workspace. The live launcher supplies the restricted kubeconfig and
+requires a non-root evaluator UID.
+
+```sh
+DOCKER_BUILDKIT=1 docker build -f .claude/skill-tests/containers/Dockerfile.codex -t kerb-codex:local .
+export KERBERATOR_CODEX_CONTAINER_IMAGE="$(docker image inspect --format '{{.Id}}' kerb-codex:local)"
+```
+
+Run this smoke test from the repository root as the non-root evaluator user.
+It exercises the shared tools and both workspace layouts with networking
+disabled, and requires no Kubernetes or provider credentials.
+
+```sh
+set -eu
+test "$(id -u)" -ne 0
+smoke_dir=$(mktemp -d /tmp/kerb-codex-smoke.XXXXXX)
+trap 'rm -rf "$smoke_dir"' EXIT
+PYTHONPATH=.claude/skill-tests PYTHONDONTWRITEBYTECODE=1 python3 - "$smoke_dir" <<'PY'
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+from agents import adapter_common, codex
+
+for arm in ("skill", "no_skill"):
+    workspace = Path(sys.argv[1]) / arm
+    workspace.mkdir()
+    request = SimpleNamespace(workspace_dir=workspace, skill_access=arm == "skill")
+    adapter_common.prepare_workspace(request, codex.SKILL_DIR)
+PY
+for arm in skill no_skill; do
+    docker run --rm --network none --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+        --tmpfs /tmp:rw,nosuid,nodev,size=64m --workdir /workspace \
+        --mount "type=bind,src=$smoke_dir/$arm,dst=/workspace,readonly" \
+        --env HOME=/tmp --env KUBECONFIG=/dev/null --entrypoint /bin/sh \
+        "${KERBERATOR_CODEX_CONTAINER_IMAGE:?build and pin the image first}" -ec '
+            codex --version
+            python3 --version
+            kubectl version --client
+            kubectl krb version
+            test -z "$(find / -xdev -readable -path "*/kerberator-*/SKILL.md" -print 2>/dev/null || :)"
+            if [ "$1" = skill ]; then
+                skill=.agents/skills/kerberator-diagnose-tenant
+                test -r "$skill/SKILL.md"
+                python3 -c "import sys; p = sys.argv[1]; compile(open(p, \"rb\").read(), p, \"exec\")" "$skill/scripts/diagnose.py"
+            else
+                test -z "$(find /workspace -path "*/kerberator-*/SKILL.md" -print)"
+            fi
+        ' smoke "$arm"
+done
+```
+
 Known limits:
 
 - GitHub does not document Copilot's JSONL. The parser was checked against a
@@ -303,6 +363,29 @@ checks about actual operations and Kubernetes state retain their existing
 verification or review path. A missing evidence source or judge error leaves
 the affected semantic items INCONCLUSIVE. DG-01 and DG-02 retain their
 existing behavior when no judge module is configured.
+
+For an advisory response-quality assessment, add `--judge-mode response_quality`
+with `--judge-module grading.llm_judge` (Copilot) or
+`--judge-module grading.codex_judge` (Codex). The benchmark CLI also accepts
+this flag, and benchmark JSON can set `"judge_mode": "response_quality"`.
+`legacy` is the default mode.
+
+The private `response_quality.json` artifact has schema version `1.0`. It
+contains the assessment status, the weighted score out of 100, dimension
+scores and reasons, important factual errors, and uncertainty notes.
+Correctness contributes 35%, completeness 25%, clarity 20%, reasoning 10%,
+and uncertainty handling 10%. An `INCONCLUSIVE` assessment has a null score.
+The judge receives the original task and final response after redaction,
+trusted verification as evaluator-side evidence, and bounded observation
+summaries. The quality assessment adds no findings to task grading.
+In this mode, existing checklist items follow their normal review path and
+may remain inconclusive pending review.
+
+The run report schema and benchmark verdict aggregation are unchanged.
+Opt-in runs record `judge_mode` in runner metadata and in benchmark config
+metadata and trial index records. The report's artifact references point to
+`response_quality.json` for those runs. Legacy runs retain the per-criterion
+`llm_judge.json` format.
 
 The CLI exits with code 0 PASS, 1 FAIL, 2 INCONCLUSIVE, or 3 for runner/CLI
 failure. `--execute` **and** `allow_agent_execution: true` in the operator
