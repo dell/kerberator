@@ -25,7 +25,9 @@ The exporter verifies completion counts, record identities, and uniqueness
 before writing results.
 
 - **Accepted** identifies the current DG-01 comparison batches. The
-  event-normalized Ready-trap replacement is used for comparison.
+  event-normalized Ready-trap replacement is used for comparison. The eight
+  DG-02 convergence-r1 fault trials are also accepted. Their repetition
+  reflects the reviewed outer slot because each singleton index starts at 1.
 - **Historical** identifies the completed DG-02 healthy cohort. Its agent and
   judge models were not verified in the saved metadata and remain blank.
 - **Superseded** identifies the quarantined original Ready-trap batch. Its

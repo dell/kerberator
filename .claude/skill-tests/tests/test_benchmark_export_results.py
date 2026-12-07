@@ -112,3 +112,11 @@ class BenchmarkExportTests(unittest.TestCase):
         self.assertIs(trial["skill_script_executed"], True)
         self.assertNotIn("UNAPPROVED_DATA", json.dumps(trial))
         self.assertEqual(exporter.command_words(f"echo python3 {skill}/scripts/collect.py")[0][0], "echo")
+
+    def test_dg02_singleton_repetition_comes_from_reviewed_slot(self):
+        benchmark = "kerb-rq-v1-b-dg02-down-live-codex-convergence-r1-no-skill-r2"
+        self.assertEqual(exporter.trial_repetition(benchmark, "no_skill", 1), 2)
+        for arm, repetition in (("skill", 1), ("no_skill", 2)):
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                exporter.trial_repetition(benchmark, arm, repetition)
+        self.assertEqual(exporter.trial_repetition(self.benchmark, "no_skill", 2), 2)

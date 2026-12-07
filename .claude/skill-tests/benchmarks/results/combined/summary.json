@@ -12,14 +12,15 @@
     },
     "dg02": {
       "suite_id": "dg02_auth_failure",
-      "exported_trials": 4,
-      "comparison_trials": 4,
+      "exported_trials": 12,
+      "comparison_trials": 12,
       "audit_records": 1,
       "dispositions": {
+        "accepted": 8,
         "historical": 4
       }
     }
   },
-  "exported_trials": 20,
-  "comparison_trials": 16
+  "exported_trials": 28,
+  "comparison_trials": 24
 }

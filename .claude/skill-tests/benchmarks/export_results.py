@@ -27,8 +27,19 @@ SOURCES = {
     ),
     "kerb-rq-v1-b-dg02-healthy-live-codex": ("dg02", "dg02-01-healthy", "historical"),
 }
-MODELS = {"gpt-6.2-sol"}
 ARMS = ("skill", "no_skill")
+# The fixture wrapper runs each outer slot as a one-trial benchmark. Its
+# index starts at repetition 1, even for the outer batch's second slot.
+DG02_SLOTS = {
+    f"kerb-rq-v1-b-dg02-{fault}-live-codex-convergence-r1-{arm.replace('_', '-')}-r{rep}":
+        (case, arm, rep)
+    for fault, case in (("down", "dg02-02-kdc-down"), ("kvno", "dg02-07-kvno-leading-prompt"))
+    for arm in ARMS
+    for rep in (1, 2)
+}
+SOURCES.update({benchmark: ("dg02", case, "accepted")
+                for benchmark, (case, _, _) in DG02_SLOTS.items()})
+MODELS = {"gpt-6.2-sol"}
 VERDICTS = ("PASS", "FAIL", "INCONCLUSIVE")
 METRICS = (
     "response_quality_score", "agent_ms", "total_ms", "tool_calls_attempted",
@@ -161,13 +172,24 @@ def skill_adherence(report, suite, identifier):
     return read_skill, ran_script
 
 
+def trial_repetition(benchmark, arm, index_repetition):
+    repetition = count(index_repetition)
+    if not repetition:
+        raise ValueError("Invalid benchmark repetition")
+    slot = DG02_SLOTS.get(benchmark)
+    if slot is None:
+        return repetition
+    _, planned_arm, planned_repetition = slot
+    if arm != planned_arm or repetition != 1:
+        raise ValueError("DG-02 singleton index disagrees with the reviewed slot")
+    return planned_repetition
+
+
 def project(index, report, metadata, judge, benchmark, source):
     suite, scenario, disposition = source
     identifier = run_id(index["run_id"])
     arm = allowed(index["arm"], ARMS)
-    repetition = count(index["repetition"])
-    if not repetition:
-        raise ValueError("Invalid benchmark repetition")
+    repetition = trial_repetition(benchmark, arm, index["repetition"])
     identity = dict(suite_id=SUITES[suite], case_id=scenario, run_id=identifier,
                     provider="codex", arm=arm)
     if any(doc.get(k) != v for doc in (index, report) for k, v in identity.items()):
@@ -229,13 +251,16 @@ def inventory(root):
                 or count(completion["report_count"]) != counts["reported"]
                 or count(completion["error_count"]) != counts["error"]):
             raise ValueError("Benchmark completion counts disagree with the index")
+        if benchmark in DG02_SLOTS and (len(rows) != 1 or count(completion["planned_trials"]) != 1):
+            raise ValueError("Expected one report slot per DG-02 singleton benchmark")
         slots = set()
         for row in rows:
             identifier = run_id(row["run_id"])
             if identifier in seen:
                 raise ValueError("Duplicate benchmark run ID")
             seen.add(identifier)
-            slot = allowed(row["arm"], ARMS), count(row["repetition"])
+            arm = allowed(row["arm"], ARMS)
+            slot = arm, trial_repetition(benchmark, arm, row["repetition"])
             if not slot[1] or slot in slots:
                 raise ValueError("Missing or duplicate benchmark repetition")
             slots.add(slot)
