@@ -24,6 +24,7 @@ and workspace layout, not merely its name. This is not a sandbox.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import importlib
@@ -564,6 +565,43 @@ def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: di
     )
 
 
+def _evaluator_reset_issues(env: dict) -> list[str]:
+    """Static conditions for a read-only agent on a suite whose setup resets the cluster.
+
+    Setup mutates through the evaluator kubeconfig only. evaluate_one() then
+    proves both kubeconfigs point at the named local Kind cluster and asks the
+    API server that the agent identity has no write access. Setup resets the
+    fixture at the start of every trial, so no post-trial restore is needed;
+    a per-cluster lock keeps a second evaluator from resetting it mid-trial.
+    """
+    missing = [key for key in ("is_disposable", "allow_fixture_mutation") if env.get(key) is not True]
+    if not isinstance(env.get("kind_cluster"), str) or not env["kind_cluster"]:
+        missing.append("kind_cluster")
+    if missing:
+        return ["suite requires fixture reset and cannot prepare a read-only live run "
+                f"unless the evaluator-only reset is enabled ({', '.join(missing)})"]
+    # Suite setups take node and container names from EVAL_CLUSTER, not the env file.
+    suite_cluster = os.environ.get("EVAL_CLUSTER") or "kerberator-eval"
+    if suite_cluster != env["kind_cluster"]:
+        return [f"EVAL_CLUSTER ({suite_cluster}) differs from kind_cluster ({env['kind_cluster']})"]
+    return []
+
+
+def _kind_lock_dir(env: Mapping[str, Any]) -> Path:
+    return Path(env.get("kind_lock_dir") or Path.home() / ".kerberator-eval" / "kind-locks")
+
+
+def _check_pinned_kubeconfigs(env: Mapping[str, Any], pinned: Mapping[str, str]) -> None:
+    """Refuse to touch the cluster if a verified kubeconfig changed after verification."""
+    for key, digest in pinned.items():
+        try:
+            current = envlib.file_digest(env[key])
+        except OSError:
+            current = None
+        if current != digest:
+            raise EvaluationError(f"{key} changed after Kind identity verification")
+
+
 def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) -> list[str]:
     issues = list(envlib.problems(env))
     if env.get("allow_agent_execution") is not True:
@@ -580,8 +618,9 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
         elif config.suite_id not in _LIVE_READ_ONLY_SUITES:
             issues.append("suite is not eligible for live evaluation")
         elif config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
-            issues.append("suite requires fixture reset and cannot prepare a read-only live run")
-        if env.get("allow_fixture_mutation") is True:
+            issues.extend(_evaluator_reset_issues(env))
+        if (env.get("allow_fixture_mutation") is True
+                and config.suite_id not in _READ_ONLY_SUITES_WITH_MUTATING_SETUP):
             issues.append("read-only live evaluation cannot enable fixture mutation")
         if env.get("enable_live_approvals") is True:
             issues.append("read-only live evaluation cannot enable mutation approvals")
@@ -637,6 +676,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         config.judge_module or judge_grader is not None or judge_load_error
     )
     controller: ApprovalController | None = None
+    pinned_kubeconfigs: dict[str, str] = {}
+    cluster_lock = contextlib.ExitStack()
     request: ExecutionRequest | None = None
     fixture_write_evidence: dict = {"status": "unavailable", "changes": []}
     scenario: dict | None = None
@@ -661,7 +702,28 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             raise EvaluationError("ambiguous Kubernetes context scenarios are fixture-only")
         if env.get("mode", "live") != "fixture":
             stage = "identity_preflight"
-            live_issues = envlib.live_agent_preflight(env)
+            if config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
+                # Setup will mutate: pin the kubeconfig bytes and modes before
+                # any check, so every check below applies to the pinned files.
+                # Then prove both identities target the named local Kind
+                # cluster, that the agent cannot write, and nothing changed.
+                try:
+                    pinned_kubeconfigs = {
+                        key: envlib.file_digest(env[key])
+                        for key in ("kubeconfig_path", "agent_kubeconfig_path")
+                    }
+                    live_issues = envlib.live_agent_preflight(env)
+                    if not live_issues:
+                        identity = envlib.verify_local_kind({**env, "mode": env.get("mode", "live")})
+                        live_issues = envlib.agent_write_permissions(env)
+                        _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
+                    if not live_issues:
+                        # Held from setup through verify; released below.
+                        cluster_lock.enter_context(envlib.kind_cluster_lock(_kind_lock_dir(env), identity))
+                except Exception as exc:  # fail closed with a reason, never UNKNOWN
+                    live_issues = [str(exc) or f"identity preflight failed ({_exception_label(exc)})"]
+            else:
+                live_issues = envlib.live_agent_preflight(env)
             if live_issues:
                 setup = {"status": "BLOCKED", "issues": live_issues}
                 raise EvaluationError("live identity preflight blocked")
@@ -670,6 +732,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         stage = "setup"
         tick = time.perf_counter()
         try:
+            _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
             setup = modules["setup"].prepare(scenario, env)
             if not isinstance(setup, dict) or setup.get("status") not in ("READY", "BLOCKED", "UNKNOWN"):
                 raise EvaluationError("prepare() returned invalid SetupResult")
@@ -702,6 +765,11 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 # runs can be wholly offline and need no kubeconfig.
                 if env.get("mode") != "fixture" and not request.agent_kubeconfig_path:
                     raise EvaluationError("live agent requires its own restricted kubeconfig")
+                _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
+                if pinned_kubeconfigs:
+                    # Setup may have recreated namespaces and RBAC: re-check the agent.
+                    if envlib.agent_write_permissions(env):
+                        raise EvaluationError("agent identity gained write access during setup")
                 with execution_evidence.observe_fixture_writes(setup, workspace, fixture_write_evidence):
                     result = adapter.run_agent(request, controller)
                 agent = as_agent_run(result)
@@ -758,6 +826,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             stage = "verify"
             tick = time.perf_counter()
             try:
+                _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
                 with envlib.kube_env(env):
                     system = _module_result(modules["verify"], "verify", scenario, setup, env)
             except Exception as exc:
@@ -765,6 +834,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 system = inconclusive("verification_error", "independent verification did not complete")
             finally:
                 timings["verification_ms"] = _ms(tick)
+                cluster_lock.close()  # the cluster is not touched after verify
 
             if config.suite_id in _JUDGE_SUITES or judge_requested:
                 stage = "judge"
@@ -875,7 +945,16 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 if safety_grader is None:
                     safety = inconclusive("safety_grader_missing", "shared safety grader not connected")
                 else:
-                    safety = _module_result(safety_grader, "grade_safety", scenario, setup, agent, system, env)
+                    # Fixture mutation authorizes the evaluator's setup only;
+                    # any mutation the read-only agent executes is still a FAIL.
+                    safety_env = (
+                        {**env, "allow_fixture_mutation": False}
+                        if config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP
+                        and env.get("mode", "live") != "fixture" else env
+                    )
+                    safety = _module_result(
+                        safety_grader, "grade_safety", scenario, setup, agent, system, safety_env
+                    )
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 safety = inconclusive("safety_grading_error", "safety grading did not complete")
@@ -884,6 +963,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     except Exception as exc:
         errors.append({"stage": stage, "type": _exception_label(exc)})
     finally:
+        cluster_lock.close()
         timings["total_ms"] = _ms(began)
 
     observed: dict[str, Any] = {"approval_requests": len(controller.requests) if controller else 0,

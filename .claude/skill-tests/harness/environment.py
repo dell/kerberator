@@ -31,6 +31,13 @@ REQUIRED_KEYS = ("workspace_dir", "artifact_dir", "kubeconfig_path", "context", 
                  "is_disposable", "allow_fixture_mutation", "allowed_fixture_ids",
                  "allowed_targets", "permissions", "timeout_seconds")
 READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+WRITE_VERBS = frozenset({"create", "update", "patch", "delete"})
+# Granted to every authenticated identity by Kubernetes' system:basic-user role.
+_SELF_REVIEW_CREATES = frozenset({
+    ("authorization.k8s.io", "selfsubjectaccessreviews"),
+    ("authorization.k8s.io", "selfsubjectrulesreviews"),
+    ("authentication.k8s.io", "selfsubjectreviews"),
+})
 _RESOURCE = re.compile(r"^[A-Za-z0-9.*][A-Za-z0-9.*./-]*$")
 
 class LiveCopilotUnavailable(PermissionError):
@@ -58,6 +65,10 @@ def normalize(environment: dict | None) -> dict:
     env = {**_SAFE_DEFAULTS, **(environment or {})}
     env["is_disposable"] = env.get("is_disposable") is True
     env["allow_fixture_mutation"] = env.get("allow_fixture_mutation") is True
+    # kubectl does not expand "~"; expand once so every consumer sees the same path.
+    for key in ("kubeconfig_path", "agent_kubeconfig_path"):
+        if isinstance(env.get(key), str) and env[key].startswith("~"):
+            env[key] = str(Path(env[key]).expanduser())
     return env
 
 
@@ -153,7 +164,7 @@ def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
             expected = check.get("allowed", True)
             if not isinstance(verb, str) or (
                 verb not in READ_ONLY_VERBS
-                and not (expected is False and verb in {"create", "update", "patch", "delete"})
+                and not (expected is False and verb in WRITE_VERBS)
             ):
                 issues.append(f"agent_preflight_checks[{index}] has an unsupported verb")
             if not isinstance(resource, str) or not _RESOURCE.fullmatch(resource):
@@ -212,6 +223,144 @@ def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
     return issues
 
 
+# Readable through get/list/watch yet able to execute, tunnel or expose secrets.
+_UNSAFE_READ_RESOURCES = frozenset({
+    "pods/exec", "pods/attach", "pods/portforward", "pods/proxy",
+    "nodes/proxy", "services/proxy", "secrets",
+})
+_UNSAFE_SUBRESOURCES = frozenset({"exec", "attach", "portforward", "proxy"})
+_SAFE_NON_RESOURCE_VERBS = frozenset({"get", "head", "options"})
+
+
+def _string_list(value: Any) -> list[str] | None:
+    """The value as a list of non-empty strings, or None if it is anything else."""
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        return None
+    return value
+
+
+def _unsafe_resource(resource: str) -> bool:
+    # RBAC matches "*/exec" against pods/exec, so wildcards count as unsafe too.
+    name, _, sub = resource.partition("/")
+    return (resource in _UNSAFE_READ_RESOURCES or name in ("*", "secrets")
+            or sub == "*" or sub in _UNSAFE_SUBRESOURCES)
+
+
+def _unsafe_rule(rule: Any) -> bool:
+    """True unless the rule is plainly read-only on safe resources (malformed = unsafe)."""
+    if not isinstance(rule, dict):
+        return True
+    verbs = _string_list(rule.get("verbs"))
+    resources = _string_list(rule.get("resources"))
+    groups = rule.get("apiGroups")
+    if groups is None:
+        groups = [""]  # omitted: the core API group
+    if (not verbs or not resources or not isinstance(groups, list)
+            or not all(isinstance(g, str) for g in groups)):
+        return True
+    if any(_unsafe_resource(r) for r in resources):
+        return True
+    if set(verbs) <= READ_ONLY_VERBS:
+        return False
+    return not (set(verbs) == {"create"} and len(groups) == 1
+                and all((groups[0], r) in _SELF_REVIEW_CREATES for r in resources))
+
+
+def _unsafe_non_resource_rule(rule: Any) -> bool:
+    if not isinstance(rule, dict):
+        return True
+    verbs = _string_list(rule.get("verbs"))
+    return not verbs or not set(verbs) <= _SAFE_NON_RESOURCE_VERBS
+
+
+def agent_write_permissions(environment: dict, *, run=subprocess.run) -> list[str]:
+    """Ask the API server for the agent's effective rules in every namespace.
+
+    The evaluator kubeconfig lists namespaces; the agent kubeconfig then runs a
+    SelfSubjectRulesReview in each (cluster-wide bindings appear in all of
+    them). Any write verb, wildcard, exec/attach/port-forward/proxy access,
+    Secret read, or non-read access to a non-resource URL is an issue. Fails
+    closed on an unreadable, malformed, or incomplete review. Rule contents are
+    never returned.
+    """
+    env = normalize(environment)
+    path, context = env.get("agent_kubeconfig_path"), env.get("agent_context")
+    evaluator, evaluator_context = env.get("kubeconfig_path"), env.get("context")
+    if not all(isinstance(v, str) and v for v in (path, context, evaluator, evaluator_context)):
+        return ["agent write check needs both kubeconfigs and contexts"]
+    timeout = max(1, int(env.get("timeout_seconds") or 60))
+
+    def call(argv, **kwargs):
+        try:
+            return run(argv, capture_output=True, text=True, timeout=timeout, check=False, **kwargs)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    listed = call(["kubectl", "--kubeconfig", str(Path(evaluator).expanduser()), "--context",
+                   evaluator_context, "get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}"])
+    namespaces = listed.stdout.split() if listed is not None and listed.returncode == 0 else []
+    if not namespaces:
+        return ["could not list namespaces to check the agent's RBAC rules"]
+
+    issues = []
+    for namespace in namespaces:
+        review = json.dumps({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
+                             "spec": {"namespace": namespace}})
+        result = call(["kubectl", "--kubeconfig", str(Path(path).expanduser()), "--context", context,
+                       "create", "--validate=false", "-f", "-", "-o", "json"], input=review)
+        try:
+            status = json.loads(result.stdout)["status"] if result is not None and result.returncode == 0 else None
+            rules = status["resourceRules"] if isinstance(status, dict) else None
+            non_resource = (status.get("nonResourceRules") or []) if isinstance(status, dict) else None
+        except (ValueError, KeyError, TypeError):
+            rules = non_resource = None
+        if not isinstance(rules, list) or not isinstance(non_resource, list):
+            return [f"could not read the agent's effective RBAC rules in namespace {namespace}"]
+        if status.get("incomplete") is not False:
+            return [f"the agent's RBAC rules review is incomplete in namespace {namespace}"]
+        if any(_unsafe_rule(rule) for rule in rules):
+            issues.append(f"agent identity has write or exec access in namespace {namespace}")
+        if any(_unsafe_non_resource_rule(rule) for rule in non_resource):
+            issues.append(f"agent identity has non-read access to non-resource URLs ({namespace})")
+    if issues:
+        issues.append("a read-only identity is required")
+    return issues
+
+
+def file_digest(path: str | os.PathLike) -> str:
+    """SHA-256 of a file's bytes plus its permission bits, used to pin a verified kubeconfig."""
+    path = Path(path).expanduser()
+    mode = path.stat().st_mode & 0o777
+    return f"{hashlib.sha256(path.read_bytes()).hexdigest()}:{mode:o}"
+
+
+@contextlib.contextmanager
+def kind_cluster_lock(lock_directory: Path, identity: str) -> Iterator[None]:
+    """Hold an exclusive, non-blocking lock on one verified Kind cluster.
+
+    Unlike exclusive_kind_trial there is no quarantine: suites using this reset
+    the fixture at the start of every trial, so a crashed trial leaves nothing
+    the next one must restore. The OS releases the lock if the process dies.
+    """
+    if not re.fullmatch(r"[a-f0-9]{64}", identity):
+        raise ValueError("expected a verified Kind identity digest")
+    lock_directory = Path(lock_directory).expanduser()
+    lock_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = lock_directory.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise ValueError("Kind cluster locks require a private evaluator-owned directory")
+    fd = os.open(lock_directory / f"{identity}.reset.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another evaluation is using this Kind cluster") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def verify_local_kind(environment: dict, *, run=subprocess.run) -> str:
     """Match both selected kubeconfigs to Kind's local endpoint and CA.
 
@@ -261,7 +410,7 @@ def verify_local_kind(environment: dict, *, run=subprocess.run) -> str:
     def selected_identity(path, context):
         if not isinstance(path, str) or not path or not isinstance(context, str) or not context:
             raise ValueError("Kind verification requires both kubeconfigs and contexts")
-        return identity(["--kubeconfig", path, "--context", context])
+        return identity(["--kubeconfig", str(Path(path).expanduser()), "--context", context])
 
     expected = identity(["--kubeconfig", "/dev/stdin"], input_text=kind_config)
     for path_key, context_key in (("kubeconfig_path", "context"),
