@@ -1,0 +1,25 @@
+{
+  "suites": {
+    "dg01": {
+      "suite_id": "dg01_kerberator_diagnose_tenant",
+      "exported_trials": 16,
+      "comparison_trials": 12,
+      "audit_records": 1,
+      "dispositions": {
+        "accepted": 12,
+        "superseded": 4
+      }
+    },
+    "dg02": {
+      "suite_id": "dg02_auth_failure",
+      "exported_trials": 4,
+      "comparison_trials": 4,
+      "audit_records": 1,
+      "dispositions": {
+        "historical": 4
+      }
+    }
+  },
+  "exported_trials": 20,
+  "comparison_trials": 16
+}
