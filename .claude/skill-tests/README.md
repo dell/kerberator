@@ -304,6 +304,16 @@ verification or review path. A missing evidence source or judge error leaves
 the affected semantic items INCONCLUSIVE. DG-01 and DG-02 retain their
 existing behavior when no judge module is configured.
 
+`--judge-module grading.llm_judge_claude` runs the same judge through the
+Claude Code CLI (no tools, no settings, no MCP servers) instead of Copilot, for
+hosts without the Copilot CLI. It uses the local Claude Code login and its own
+minimal system prompt, so user settings and CLAUDE.md files don't affect
+verdicts. `--judge-model` is required, and for a Claude agent it must differ
+from the agent's model (for example `claude-sonnet-5-5` for `claude-opus-5-5`
+runs); even then the judge is not fully independent, so don't compare its
+scores directly with Copilot-judged runs. Reports record
+`judge_provider: claude`, including failed judgments.
+
 The CLI exits with code 0 PASS, 1 FAIL, 2 INCONCLUSIVE, or 3 for runner/CLI
 failure. `--execute` **and** `allow_agent_execution: true` in the operator
 config are required. If an adapter or shared safety grader is unavailable,

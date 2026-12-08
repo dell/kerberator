@@ -485,7 +485,10 @@ def _run_judge(
         else None
     )
     if not isinstance(provider, str) or not provider.strip():
-        provider = module_name if judge_grader is not None else None
+        # A judge module may name its provider (e.g. "claude") so failed runs
+        # are still attributed correctly; otherwise fall back to the module.
+        provider = (getattr(judge_grader, "JUDGE_PROVIDER", None) or module_name
+                    if judge_grader is not None else None)
 
     record: dict[str, Any] = {
         "schema_version": "1.0",
@@ -893,7 +896,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                             judge_integration_findings
                         ).status,
                         "judge_module": config.judge_module,
-                        "judge_provider": config.judge_module,
+                        "judge_provider": getattr(judge_grader, "JUDGE_PROVIDER", None)
+                        or config.judge_module,
                         "requested_model": config.judge_model,
                         "observed_model": None,
                         "judgments": [],
