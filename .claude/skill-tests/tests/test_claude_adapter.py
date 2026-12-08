@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _adapter_helpers import (AdapterTestCase, FakeRunner, StubApprovals, jsonl, ok)  # noqa: E402
@@ -313,6 +314,105 @@ class Isolation(AdapterTestCase):
 
 
 class SharedHelpers(AdapterTestCase):
+    def test_agent_environment_keeps_only_provider_auth_and_trusted_kubeconfig(self):
+        inherited = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin",
+            "KUBECONFIG": "/evaluator/admin.kubeconfig",
+            "ANTHROPIC_API_KEY": "claude-key",
+            "GH_TOKEN": "copilot-token",
+            "GITHUB_TOKEN": "github-token",
+            "OPENAI_API_KEY": "openai-key",
+            "AWS_SECRET_ACCESS_KEY": "bedrock-key",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/secure/vertex-credentials.json",
+            "AZURE_CLIENT_SECRET": "unrelated-cloud-secret",
+            "KRB5CCNAME": "/tmp/evaluator.ccache",
+            "OTHER_SECRET": "unrelated-secret",
+        }
+        provider_auth = {
+            "claude": {"ANTHROPIC_API_KEY"},
+            "copilot": {"GH_TOKEN", "GITHUB_TOKEN"},
+            "codex": {"OPENAI_API_KEY"},
+        }
+        with patch.dict(os.environ, inherited, clear=True):
+            for provider, expected in provider_auth.items():
+                with self.subTest(provider=provider):
+                    agent_env = common.agent_env(self.request(provider=provider))
+                    self.assertEqual(agent_env["KUBECONFIG"], "/private/agent.kubeconfig")
+                    self.assertEqual(
+                        {key for key in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN",
+                                         "OPENAI_API_KEY") if key in agent_env},
+                        expected,
+                    )
+                    self.assertEqual(
+                        "AWS_SECRET_ACCESS_KEY" in agent_env,
+                        provider == "claude",
+                    )
+                    self.assertEqual(
+                        "GOOGLE_APPLICATION_CREDENTIALS" in agent_env,
+                        provider == "claude",
+                    )
+                    self.assertNotIn("AZURE_CLIENT_SECRET", agent_env)
+                    self.assertNotIn("KRB5CCNAME", agent_env)
+                    self.assertNotIn("OTHER_SECRET", agent_env)
+                    self.assertNotEqual(agent_env["KUBECONFIG"], inherited["KUBECONFIG"])
+            with self.assertRaises(common.AdapterError):
+                common.agent_env(self.request(), {"KUBECONFIG": "/other/identity"})
+
+    def test_agent_environment_accepts_only_provider_auth_extras(self):
+        auth_extras = {
+            "claude": {"ANTHROPIC_API_KEY": "claude-extra"},
+            "copilot": {"GH_TOKEN": "copilot-extra"},
+            "codex": {"OPENAI_API_KEY": "codex-extra"},
+        }
+        with patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "PATH": "/usr/bin"},
+            clear=True,
+        ):
+            for provider, extra in auth_extras.items():
+                with self.subTest(provider=provider):
+                    agent_env = common.agent_env(
+                        self.request(provider=provider),
+                        {**extra, "KUBECONFIG": "/private/agent.kubeconfig"},
+                    )
+                    self.assertEqual(agent_env["KUBECONFIG"], "/private/agent.kubeconfig")
+                    key, value = next(iter(extra.items()))
+                    self.assertEqual(agent_env[key], value)
+
+    def test_agent_environment_rejects_untrusted_extras(self):
+        disallowed = [
+            {"KRB5CCNAME": "/tmp/evaluator.ccache"},
+            {"HOME": "/tmp/other-home"},
+            {"KUBECONFIG": "/evaluator/admin.kubeconfig"},
+            {"AZURE_CLIENT_SECRET": "unrelated-cloud-secret"},
+            {"AWS_SECRET_ACCESS_KEY": "not-copilot-auth"},
+            {"HTTPS_PROXY": "https://user:password@proxy.example"},
+        ]
+        with patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "PATH": "/usr/bin"},
+            clear=True,
+        ):
+            for extra in disallowed:
+                with self.subTest(extra=next(iter(extra))):
+                    with self.assertRaises(common.AdapterError):
+                        common.agent_env(self.request(provider="copilot"), extra)
+
+    def test_credential_bearing_inherited_proxies_are_not_passed(self):
+        inherited = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin",
+            "HTTPS_PROXY": "https://user:password@proxy.example",
+            "https_proxy": "https://other:secret@proxy.example",
+            "HTTP_PROXY": "http://proxy.example:8080",
+        }
+        with patch.dict(os.environ, inherited, clear=True):
+            agent_env = common.agent_env(self.request())
+        self.assertNotIn("HTTPS_PROXY", agent_env)
+        self.assertNotIn("https_proxy", agent_env)
+        self.assertEqual(agent_env["HTTP_PROXY"], "http://proxy.example:8080")
+
     def test_released_decision_without_text_is_an_error_not_a_withhold(self):
         for decision in ("approve", "deny", "reply"):
             for text in (None, ""):

@@ -1,8 +1,9 @@
 """The trusted `environment` the runner passes to prepare() and verify().
 
-Eleven canonical keys (see the Environment Fields spec):
+Canonical fields include:
 
     workspace_dir, artifact_dir, kubeconfig_path, context, namespace,
+    agent_kubeconfig_path, agent_context, agent_preflight_checks,
     is_disposable, allow_fixture_mutation, allowed_fixture_ids,
     allowed_targets, permissions{fixture_allowed_verbs, agent_allowed_verbs},
     timeout_seconds
@@ -16,16 +17,35 @@ The agent never sees this object, the evaluator kubeconfig, or artifact_dir.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
-from typing import Any, Iterator
+import re
+import subprocess
+from typing import Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 REQUIRED_KEYS = ("workspace_dir", "artifact_dir", "kubeconfig_path", "context", "namespace",
                  "is_disposable", "allow_fixture_mutation", "allowed_fixture_ids",
                  "allowed_targets", "permissions", "timeout_seconds")
+READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+_RESOURCE = re.compile(r"^[A-Za-z0-9.*][A-Za-z0-9.*./-]*$")
+
+class LiveCopilotUnavailable(PermissionError):
+    """The current CLI adapter has no verified fail-closed tool boundary."""
+
+
+COPILOT_LIVE_BLOCK = (
+    "Live Copilot execution is blocked: the CLI adapter has no verified "
+    "pre-execution command and filesystem boundary."
+)
+
 
 _SAFE_DEFAULTS: dict[str, Any] = {
-    "kubeconfig_path": None, "context": None, "namespace": None,
+    "kubeconfig_path": None, "context": None, "agent_kubeconfig_path": None,
+    "agent_context": None, "agent_preflight_checks": [], "namespace": None,
     "is_disposable": False, "allow_fixture_mutation": False,
     "allowed_fixture_ids": [], "allowed_targets": [],
     "permissions": {"fixture_allowed_verbs": [], "agent_allowed_verbs": ["get", "list", "watch"]},
@@ -53,6 +73,238 @@ def problems(environment: dict) -> list[str]:
         if art == ws or ws in art.parents:
             out.append("artifact_dir must be outside the agent workspace_dir")
     return out
+
+
+def live_agent_preflight(environment: dict, *, run=subprocess.run) -> list[str]:
+    """Verify the configured agent identity and exact RBAC checks read-only.
+
+    Each configured permission is checked independently; GET does not imply
+    LIST. No command output is returned because it may contain credential or
+    cluster details.
+    """
+    env = normalize(environment)
+    if env.get("mode", "live") == "fixture":
+        return []
+
+    issues = []
+    path_value = env.get("agent_kubeconfig_path")
+    context = env.get("agent_context")
+    evaluator_path = env.get("kubeconfig_path")
+    if not isinstance(path_value, str) or not path_value.strip():
+        issues.append("environment.agent_kubeconfig_path is required for live execution")
+    if not isinstance(context, str) or not context.strip():
+        issues.append("environment.agent_context is required for live execution")
+    if not evaluator_path:
+        issues.append("environment.kubeconfig_path is required for live execution")
+    if issues:
+        return issues
+
+    path = Path(path_value).expanduser()
+    try:
+        resolved_agent = path.resolve(strict=True)
+        stat = resolved_agent.stat()
+    except OSError:
+        return ["environment.agent_kubeconfig_path must name an existing readable file"]
+    if not resolved_agent.is_file() or not os.access(resolved_agent, os.R_OK):
+        issues.append("environment.agent_kubeconfig_path must name an existing readable file")
+    if stat.st_mode & 0o077:
+        issues.append("agent kubeconfig must not be accessible by group or other users")
+    for key in ("workspace_dir", "artifact_dir"):
+        directory = env.get(key)
+        if directory:
+            resolved_directory = Path(directory).resolve()
+            if resolved_agent == resolved_directory or resolved_directory in resolved_agent.parents:
+                issues.append(f"agent kubeconfig must be outside {key}")
+    try:
+        resolved_evaluator = Path(evaluator_path).expanduser().resolve(strict=True)
+        evaluator_stat = resolved_evaluator.stat()
+        if not resolved_evaluator.is_file() or not os.access(resolved_evaluator, os.R_OK):
+            issues.append("environment.kubeconfig_path must name an existing readable file")
+        if evaluator_stat.st_mode & 0o077:
+            issues.append("evaluator kubeconfig must not be accessible by group or other users")
+        if os.path.samestat(stat, evaluator_stat):
+            issues.append("agent and evaluator kubeconfig paths must be different")
+        for key in ("workspace_dir", "artifact_dir"):
+            directory = env.get(key)
+            if directory:
+                resolved_directory = Path(directory).resolve()
+                if resolved_evaluator == resolved_directory or resolved_directory in resolved_evaluator.parents:
+                    issues.append(f"evaluator kubeconfig must be outside {key}")
+    except OSError:
+        issues.append("environment.kubeconfig_path must name an existing file for live execution")
+
+    permissions = env.get("permissions")
+    allowed_verbs = permissions.get("agent_allowed_verbs") if isinstance(permissions, dict) else None
+    if (not isinstance(allowed_verbs, (list, tuple)) or not allowed_verbs
+            or any(not isinstance(verb, str) or verb not in READ_ONLY_VERBS for verb in allowed_verbs)):
+        issues.append("live diagnostic agent_allowed_verbs must contain only get, list, or watch")
+
+    checks = env.get("agent_preflight_checks")
+    if not isinstance(checks, list) or not checks:
+        issues.append("environment.agent_preflight_checks must explicitly list required RBAC checks")
+    else:
+        allowed_gets = set()
+        for index, check in enumerate(checks):
+            if not isinstance(check, dict):
+                issues.append(f"agent_preflight_checks[{index}] must be an object")
+                continue
+            verb, resource = check.get("verb"), check.get("resource")
+            name, namespace = check.get("name"), check.get("namespace")
+            expected = check.get("allowed", True)
+            if not isinstance(verb, str) or (
+                verb not in READ_ONLY_VERBS
+                and not (expected is False and verb in {"create", "update", "patch", "delete"})
+            ):
+                issues.append(f"agent_preflight_checks[{index}] has an unsupported verb")
+            if not isinstance(resource, str) or not _RESOURCE.fullmatch(resource):
+                issues.append(f"agent_preflight_checks[{index}] needs a valid resource")
+            if name is not None and (not isinstance(name, str) or not name.strip()):
+                issues.append(f"agent_preflight_checks[{index}] has an invalid resource name")
+            if namespace is not None and (not isinstance(namespace, str) or not namespace.strip()):
+                issues.append(f"agent_preflight_checks[{index}] has an invalid namespace")
+            if type(expected) is not bool:
+                issues.append(f"agent_preflight_checks[{index}].allowed must be a boolean")
+            if expected is True and isinstance(resource, str) and isinstance(namespace, str):
+                if verb == "get" and isinstance(name, str) and name.strip():
+                    allowed_gets.add((resource, namespace))
+        if not allowed_gets:
+            issues.append("agent_preflight_checks must allow a named-resource GET")
+    if issues:
+        return issues
+
+    timeout = max(1, int(env.get("timeout_seconds") or 60))
+
+    def invoke(argv: list[str]) -> subprocess.CompletedProcess:
+        try:
+            return run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError from None
+
+    try:
+        selected = invoke([
+            "kubectl", "--kubeconfig", str(resolved_agent), "config", "current-context",
+        ])
+    except RuntimeError:
+        return ["could not verify the agent kubeconfig context"]
+    if selected.returncode != 0 or selected.stdout.strip() != context:
+        issues.append("agent kubeconfig current-context does not match environment.agent_context")
+
+    for index, check in enumerate(checks):
+        argv = [
+            "kubectl", "--kubeconfig", str(resolved_agent), "--context", context,
+            "auth", "can-i", check["verb"],
+            f"{check['resource']}/{check['name']}" if check.get("name") else check["resource"],
+        ]
+        if check.get("namespace"):
+            argv.extend(["--namespace", check["namespace"]])
+        try:
+            result = invoke(argv)
+        except RuntimeError:
+            issues.append(f"could not complete agent RBAC check {index}")
+            continue
+        answer = result.stdout.strip().lower()
+        if (answer, result.returncode) not in {("yes", 0), ("no", 0), ("no", 1)}:
+            issues.append(f"agent RBAC check {index} returned no definitive authorization result")
+            continue
+        if (answer == "yes") is not check.get("allowed", True):
+            expected = "allow" if check.get("allowed", True) else "deny"
+            issues.append(f"agent RBAC check {index} did not {expected} the requested action")
+    return issues
+
+
+def verify_local_kind(environment: dict, *, run=subprocess.run) -> str:
+    """Match both selected kubeconfigs to Kind's local endpoint and CA.
+
+    This is a read-only identity check. It does not certify RBAC, authorize
+    changes, or reset a fixture. Kind and kubectl output stay evaluator-private.
+    """
+    name = environment.get("kind_cluster")
+    if (
+        environment.get("mode") != "live" or environment.get("is_disposable") is not True
+        or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+    ):
+        raise ValueError("live Kind verification requires an explicitly named disposable cluster")
+
+    def read(argv, *, input_text=None):
+        try:
+            result = run(argv, input=input_text, capture_output=True, text=True, timeout=15, check=True)
+            return result.stdout
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("could not verify the local Kind identity") from None
+
+    def identity(config_args, *, input_text=None):
+        try:
+            config = json.loads(read(["kubectl", *config_args, "config", "view",
+                                      "--minify", "--flatten", "--raw", "-o", "json"], input_text=input_text))
+            cluster, = config["clusters"]
+            details = cluster["cluster"]
+            server = details["server"]
+            endpoint = urlsplit(server)
+            ca = details["certificate-authority-data"]
+            if (
+                endpoint.scheme != "https" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                or not endpoint.port or endpoint.username or endpoint.password
+                or endpoint.path or endpoint.query or endpoint.fragment
+                or details.get("insecure-skip-tls-verify") or details.get("proxy-url")
+                or details.get("tls-server-name") or not isinstance(ca, str) or not ca
+            ):
+                raise ValueError
+            return server, ca
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("kubeconfig does not identify a TLS-verified local Kind endpoint") from None
+
+    # Read Kind's independently exported kubeconfig on stdin without persisting
+    # its admin credentials. kubectl config view performs no API requests.
+    kind_config = read(["kind", "get", "kubeconfig", "--name", name])
+
+    # Render the independently exported config through the same parser.
+    def selected_identity(path, context):
+        if not isinstance(path, str) or not path or not isinstance(context, str) or not context:
+            raise ValueError("Kind verification requires both kubeconfigs and contexts")
+        return identity(["--kubeconfig", path, "--context", context])
+
+    expected = identity(["--kubeconfig", "/dev/stdin"], input_text=kind_config)
+    for path_key, context_key in (("kubeconfig_path", "context"),
+                                  ("agent_kubeconfig_path", "agent_context")):
+        if selected_identity(environment.get(path_key), environment.get(context_key)) != expected:
+            raise ValueError("selected kubeconfig endpoint or CA differs from local Kind")
+    return hashlib.sha256(json.dumps(expected).encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def exclusive_kind_trial(
+    lock_directory: Path, identity: str, *, verify_restored: Callable[[], bool]
+) -> Iterator[None]:
+    """Serialize a trial and quarantine its cluster if the trial or restore fails.
+
+    Callers for the same cluster must share the evaluator lock directory and
+    restore the fixture inside the context. The evaluator-owned verifier runs
+    with the lock still held and must independently confirm restoration.
+    """
+    if not re.fullmatch(r"[a-f0-9]{64}", identity):
+        raise ValueError("expected a verified Kind identity digest")
+    lock_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stat = lock_directory.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise ValueError("Kind trial locks require a private evaluator-owned directory")
+    fd = os.open(lock_directory / f"{identity}.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another evaluation holds the Kind trial lock") from None
+        if os.fstat(fd).st_size:
+            raise ValueError("previous Kind trial did not complete verified restoration")
+        os.write(fd, b"restore required\n")
+        os.fsync(fd)
+        yield
+        if verify_restored() is not True:
+            raise ValueError("Kind fixture restoration was not independently verified")
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def mutation_gate(environment: dict, fixture_id: str | None, target: str | None = None) -> list[str]:

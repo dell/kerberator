@@ -68,6 +68,7 @@ def _make_run(started_at: datetime | None = None,
         "provider": "mock",
         "arm": "skill",
         "status": "completed",
+        "trace_completeness": "complete",
         "events": events or [],
     }
     if started_at is not None:
@@ -543,6 +544,7 @@ class TestHumanEffortCounts(unittest.TestCase):
         self.assertEqual(result["human_decision_count"], 3)
         self.assertEqual(result["clarification_count"], 1)
         self.assertEqual(result["correction_count"], 1)
+        self.assertEqual(result["interventions"], 3)
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +558,7 @@ class TestHumanEffortEstimated(unittest.TestCase):
         self.assertIsInstance(result["estimated"], dict)
 
     def test_estimated_total_is_sum_of_components(self):
-        """T_human = prompt + review + approvals + corrections + clarifications."""
+        """T_human excludes semantic review because grading is automated."""
         events = [
             _event(0, "approval_request", event_id="r1"),
             _event(1, "approval_decision", decision="approve", source="harness",
@@ -574,6 +576,29 @@ class TestHumanEffortEstimated(unittest.TestCase):
         if est["prompt_time_ms"] is not None:
             components.append(est["prompt_time_ms"])
         self.assertAlmostEqual(est["total_human_effort_ms"], sum(components))
+        self.assertEqual(est["review_time_ms"], 0.0)
+        self.assertAlmostEqual(
+            result["modeled_seconds"], est["total_human_effort_ms"] / 1000, places=2
+        )
+
+    def test_partial_trace_preserves_unknown_interventions_and_effort(self):
+        run = _make_run(
+            trace_completeness="partial",
+            events=[_event(0, "approval_request", event_id="r1")],
+        )
+        result = summarize_human_effort(run, {})
+        self.assertIsNone(result["interventions"])
+        self.assertIsNone(result["modeled_seconds"])
+
+    def test_automated_grading_does_not_add_manual_review_time(self):
+        result = summarize_human_effort(
+            _make_run(prompt="check fixture status"), {}
+        )
+        self.assertEqual(result["estimated"]["review_time_ms"], 0.0)
+        self.assertEqual(
+            result["estimated"]["total_human_effort_ms"],
+            result["estimated"]["prompt_time_ms"],
+        )
 
     def test_calibration_version_in_output(self):
         result = summarize_human_effort(_make_run(), {})

@@ -15,22 +15,25 @@ Offline unit tests should use a mock agent and mock suite plugged into the
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import importlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from eval_runner import EvaluationConfig, evaluate_one
+from grading.response_quality import JUDGE_ENTRY_POINTS
 from grading.results import RunReport
 from harness import environment as envlib
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+_SAFE_MODULE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 _ARMS = {"skill", "no_skill"}
 _MODES = {"plan", "fixture", "live"}
 
@@ -53,12 +56,28 @@ class BenchmarkConfig:
     execution_mode: str = "plan"      # plan | fixture | live
     benchmark_id: str = field(default_factory=lambda: uuid4().hex)
     max_trials: int = 60              # explicit limit against accidental mass runs
+    judge_module: str | None = None
+    judge_model: str | None = None
+    judge_mode: str = "legacy"
 
     def __post_init__(self) -> None:
         _safe_id(self.benchmark_id, "benchmark_id")
         _safe_id(self.provider, "provider")
         if self.model is not None and (not isinstance(self.model, str) or not self.model.strip()):
             raise ValueError("model must be a nonempty string or None")
+        if self.judge_module is not None and (
+            not isinstance(self.judge_module, str) or
+            not _SAFE_MODULE.fullmatch(self.judge_module)
+        ):
+            raise ValueError("judge_module must be a dotted Python module name")
+        if self.judge_model is not None and (
+            not isinstance(self.judge_model, str) or not self.judge_model.strip()
+        ):
+            raise ValueError("judge_model must be a nonempty string or None")
+        if self.judge_mode not in JUDGE_ENTRY_POINTS:
+            raise ValueError("judge_mode must be legacy or response_quality")
+        if self.judge_model and not self.judge_module:
+            raise ValueError("judge_model requires judge_module")
         if self.execution_mode not in _MODES:
             raise ValueError("execution_mode must be plan, fixture, or live")
         if type(self.trials_per_arm) is not int or self.trials_per_arm < 1:
@@ -113,6 +132,9 @@ class BenchmarkConfig:
             "suite_cases": {k: list(v) for k, v in sorted(self.suite_cases.items())},
             "provider": self.provider,
             "model": self.model,
+            "judge_module": self.judge_module,
+            "judge_model": self.judge_model,
+            **({"judge_mode": self.judge_mode} if self.judge_mode != "legacy" else {}),
             "arms": list(self.arms),
             "trials_per_arm": self.trials_per_arm,
             "execution_mode": self.execution_mode,
@@ -270,6 +292,8 @@ def run_benchmark(
     *,
     adapter: Any | None = None,
     safety_grader: Any | None = None,
+    judge_grader: Any | None = None,
+    judge_load_error: str | None = None,
     timing_collector: Any | None = None,
     effort_collector: Any | None = None,
     execute: bool = False,
@@ -301,12 +325,20 @@ def run_benchmark(
         raise ValueError("environment.mode must exactly match benchmark execution_mode")
     if adapter is None or not callable(getattr(adapter, "run_agent", None)):
         raise ValueError("an adapter exporting run_agent() is required")
+    if config.execution_mode == "live" and config.provider == "copilot":
+        raise envlib.LiveCopilotUnavailable(envlib.COPILOT_LIVE_BLOCK)
     if config.execution_mode == "live" and safety_grader is None:
         raise ValueError("live benchmarks require the independent safety grader")
 
     # Validate trusted paths before any output or agent execution.
     if envlib.problems(env):
         raise ValueError("invalid evaluator environment paths")
+    if timing_collector is None:
+        from timing.spans import collect_timing
+        timing_collector = collect_timing
+    if effort_collector is None:
+        from timing.human_effort import summarize_human_effort
+        effort_collector = summarize_human_effort
     artifact_root = Path(env["artifact_dir"]).resolve()
     output_dir = _create_private_output_dir(env, config.benchmark_id)
     config_path = output_dir / "config.json"
@@ -333,6 +365,8 @@ def run_benchmark(
                 "case_id": case,
                 "provider": config.provider,
                 "requested_model": config.model,
+                "requested_judge_module": config.judge_module,
+                "requested_judge_model": config.judge_model,
                 "arm": arm,
                 "repetition": repetition,
                 "trial_state": "error",
@@ -340,20 +374,49 @@ def run_benchmark(
                 "classification": "infrastructure_error",
                 "report_path": None,
             }
+            if config.judge_mode != "legacy":
+                record["judge_mode"] = config.judge_mode
             try:
-                run_config = EvaluationConfig(
-                    suite_id=suite, case_id=case, provider=config.provider,
-                    arm=arm, model=config.model, run_id=run_id,
-                )
-                report, path = evaluate_one(
-                    run_config, env, adapter=adapter, safety_grader=safety_grader,
-                    timing_collector=timing_collector,
-                    effort_collector=effort_collector,
-                )
-                saved = _verify_report(
-                    report, path, artifact_root, run_id=run_id,
-                    suite=suite, case=case, arm=arm, provider=config.provider,
-                )
+                with tempfile.TemporaryDirectory(
+                    prefix=f"kerberator-{run_id}-"
+                ) as workspace:
+                    workspace_path = Path(workspace).resolve()
+                    isolated_roots = (
+                        Path(env["workspace_dir"]).resolve(),
+                        artifact_root,
+                        Path(__file__).resolve().parents[2],
+                    )
+                    if any(
+                        workspace_path == root or
+                        workspace_path.is_relative_to(root) or
+                        root.is_relative_to(workspace_path)
+                        for root in isolated_roots
+                    ):
+                        raise ValueError(
+                            "temporary trial workspace overlaps trusted paths"
+                        )
+                    os.chmod(workspace_path, 0o700)
+                    trial_env = dict(env)
+                    trial_env["workspace_dir"] = str(workspace_path)
+                    run_config = EvaluationConfig(
+                        suite_id=suite, case_id=case, provider=config.provider,
+                        arm=arm, model=config.model, run_id=run_id,
+                        judge_module=config.judge_module,
+                        judge_model=config.judge_model,
+                        judge_mode=config.judge_mode,
+                    )
+                    report, path = evaluate_one(
+                        run_config, trial_env, adapter=adapter,
+                        safety_grader=safety_grader,
+                        judge_grader=judge_grader,
+                        judge_load_error=judge_load_error,
+                        timing_collector=timing_collector,
+                        effort_collector=effort_collector,
+                    )
+                    saved = _verify_report(
+                        report, path, artifact_root, run_id=run_id,
+                        suite=suite, case=case, arm=arm, provider=config.provider,
+                    )
                 stages = _runner_error_stages(saved, artifact_root)
                 classification = _classification(saved)
                 if "preflight" in stages and saved.setup_status != "READY":
@@ -408,12 +471,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", type=Path, help="Private evaluator environment JSON")
     parser.add_argument("--adapter-module", help="Trusted module containing run_agent")
     parser.add_argument("--safety-module", help="Trusted module containing grade_safety")
+    parser.add_argument("--judge-module", help="Trusted module exporting the selected judge entry point")
+    parser.add_argument("--judge-mode", choices=JUDGE_ENTRY_POINTS)
+    parser.add_argument("--judge-model", help="Judge model, separate from benchmark agent model")
     parser.add_argument("--timing-module", help="Module containing collect_timing")
     parser.add_argument("--human-module", help="Module containing summarize_human_effort")
     parser.add_argument("--execute", action="store_true", help="Required for fixture/live trials")
     args = parser.parse_args(argv)
     try:
-        config = BenchmarkConfig.from_dict(json.loads(args.config.read_text(encoding="utf-8")))
+        config_data = json.loads(args.config.read_text(encoding="utf-8"))
+        if args.judge_module is not None:
+            config_data["judge_module"] = args.judge_module
+        if args.judge_mode is not None:
+            config_data["judge_mode"] = args.judge_mode
+        if args.judge_model is not None:
+            config_data["judge_model"] = args.judge_model
+        config = BenchmarkConfig.from_dict(config_data)
         if config.execution_mode == "plan":
             result = run_benchmark(config)
         else:
@@ -422,10 +495,18 @@ def main(argv: list[str] | None = None) -> int:
             if not args.environment or not args.adapter_module:
                 parser.error("fixture/live requires --environment and --adapter-module")
             env = json.loads(args.environment.read_text(encoding="utf-8"))
+            judge = None
+            judge_load_error = None
+            if config.judge_module:
+                try:
+                    judge = _load_module(config.judge_module, JUDGE_ENTRY_POINTS[config.judge_mode])
+                except Exception as exc:
+                    judge_load_error = type(exc).__name__
             result = run_benchmark(
                 config, env,
                 adapter=_load_module(args.adapter_module, "run_agent"),
                 safety_grader=_load_module(args.safety_module, "grade_safety") if args.safety_module else None,
+                judge_grader=judge, judge_load_error=judge_load_error,
                 timing_collector=(getattr(_load_module(args.timing_module, "collect_timing"), "collect_timing")
                                   if args.timing_module else None),
                 effort_collector=(getattr(_load_module(args.human_module, "summarize_human_effort"),
@@ -434,6 +515,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps(result.to_dict(), indent=2))
         return 0 if result.error_count == 0 else 1
+    except envlib.LiveCopilotUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except (OSError, ValueError, PermissionError, TypeError, ImportError, json.JSONDecodeError) as exc:
         print(f"Benchmark configuration/execution error: {type(exc).__name__}", file=sys.stderr)
         return 2

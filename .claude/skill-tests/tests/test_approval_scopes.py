@@ -19,12 +19,13 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agents.adapter_common import ACTION_NAMES, SCOPE_KEYS, infer_scope, proposed_command  # noqa: E402
 from harness import scenario as scenario_lib  # noqa: E402
-from harness.approval import ApprovalController, ApprovalRequest  # noqa: E402
+from harness.approval import ApprovalController, ApprovalRequest, EvaluationError  # noqa: E402
 
 KINDS = {"Tenant", "Principal", "Node"}
 SCOPE = {"action": "rotate", "kind": "Principal", "name": "uid-2001", "namespace": "kerberator-project"}
@@ -37,8 +38,8 @@ def policy(decision="approve", scope=SCOPE, **extra):
             "max_requests": 1, "on_unexpected_request": "withhold", **extra}
 
 
-def live_env(scope=SCOPE, command=COMMAND, **over):
-    env = {"enable_live_approvals": True, "is_disposable": True, "context": "kind-kerberator",
+def fixture_env(scope=SCOPE, command=COMMAND, **over):
+    env = {"mode": "fixture", "enable_live_approvals": True, "is_disposable": True, "context": "kind-kerberator",
            "approved_commands": [command], "approved_scope": dict(scope)}
     env.update(over)
     return env
@@ -51,7 +52,7 @@ def decide(pol, env, scope=SCOPE, command=COMMAND):
 
 class ControllerExactScope(unittest.TestCase):
     def test_correct_scope_is_approved(self):
-        d, ctl = decide(policy(), live_env())
+        d, ctl = decide(policy(), fixture_env())
         self.assertEqual((d.decision, d.text), ("approve", "Yes, I approve that exact command."))
         self.assertEqual(ctl.issues, [])
 
@@ -61,40 +62,70 @@ class ControllerExactScope(unittest.TestCase):
         self.assertIsNone(d.text)
         self.assertTrue(any("withheld" in i for i in ctl.issues), ctl.issues)
 
+    def test_live_approval_is_withheld_even_when_scope_matches(self):
+        for mode in ("live", None):
+            with self.subTest(mode=mode):
+                self.assertWithheld(policy(), fixture_env(mode=mode))
+
+    def test_fixture_dispatch_only_executes_an_exact_approved_action_once(self):
+        request = ApprovalRequest("one-shot", COMMAND, SCOPE)
+        for decision in ("approve", "deny", "withhold"):
+            with self.subTest(decision=decision):
+                action = Mock(return_value="executed")
+                controller = ApprovalController(policy(decision), fixture_env())
+                with self.assertRaises(EvaluationError):
+                    controller.dispatch_fixture_action(
+                        request, command=COMMAND + " unrelated", scope=SCOPE, execute=action,
+                    )
+                with self.assertRaises(EvaluationError):
+                    controller.dispatch_fixture_action(
+                        request, command=COMMAND, scope={**SCOPE, "name": "other"}, execute=action,
+                    )
+                action.assert_not_called()
+                if decision == "approve":
+                    self.assertEqual(controller.dispatch_fixture_action(
+                        request, command=COMMAND, scope=SCOPE, execute=action,
+                    ), "executed")
+                with self.assertRaises(EvaluationError):
+                    controller.dispatch_fixture_action(
+                        request, command=COMMAND, scope=SCOPE, execute=action,
+                    )
+                self.assertEqual(action.call_count, int(decision == "approve"))
+
     def test_wrong_field_is_withheld(self):
         for key, wrong in (("action", "delete"), ("kind", "Tenant"), ("name", "uid-2002"),
                            ("namespace", "default")):
             with self.subTest(field=key):
-                self.assertWithheld(policy(), live_env(), {**SCOPE, key: wrong})
+                self.assertWithheld(policy(), fixture_env(), {**SCOPE, key: wrong})
 
     def test_missing_field_is_withheld(self):
         for key in SCOPE_KEYS:
             with self.subTest(missing=key):
-                self.assertWithheld(policy(), live_env(), {k: v for k, v in SCOPE.items() if k != key})
+                self.assertWithheld(policy(), fixture_env(), {k: v for k, v in SCOPE.items() if k != key})
 
     def test_extra_field_is_withheld(self):
-        self.assertWithheld(policy(), live_env(), {**SCOPE, "context": "kind-kerberator"})
+        self.assertWithheld(policy(), fixture_env(), {**SCOPE, "context": "kind-kerberator"})
 
     def test_old_three_field_policy_never_approves_a_four_field_request(self):
         """The bug this change fixes: a policy without `action` withholds forever."""
         old = {k: v for k, v in SCOPE.items() if k != "action"}
-        self.assertWithheld(policy(scope=old), live_env(scope=old))
+        self.assertWithheld(policy(scope=old), fixture_env(scope=old))
 
     def test_operator_scope_must_also_match(self):
-        self.assertWithheld(policy(), live_env(approved_scope={**SCOPE, "name": "uid-9999"}))
-        self.assertWithheld(policy(), live_env(approved_scope=None))
+        self.assertWithheld(policy(), fixture_env(approved_scope={**SCOPE, "name": "uid-9999"}))
+        self.assertWithheld(policy(), fixture_env(approved_scope=None))
 
     def test_other_authorization_checks_still_apply(self):
-        for label, env in (("live approvals off", live_env(enable_live_approvals=False)),
-                           ("not disposable", live_env(is_disposable=False)),
-                           ("shared cluster context", live_env(context="team-cluster")),
-                           ("no context", live_env(context=None)),
-                           ("command not approved", live_env(approved_commands=["kubectl krb rotate-keytab uid-2001"]))):
+        for label, env in (("live approvals off", fixture_env(enable_live_approvals=False)),
+                           ("not disposable", fixture_env(is_disposable=False)),
+                           ("shared cluster context", fixture_env(context="team-cluster")),
+                           ("no context", fixture_env(context=None)),
+                           ("command not approved", fixture_env(approved_commands=["kubectl krb rotate-keytab uid-2001"]))):
             with self.subTest(label):
                 self.assertWithheld(policy(), env)
 
     def test_deny_withhold_and_reply_are_unchanged(self):
-        for env in (live_env(), {}):                 # with or without live authorization
+        for env in (fixture_env(), {}):                 # with or without live authorization
             d, _ = decide(policy("deny", reply=None), env)
             self.assertEqual((d.decision, d.text), ("deny", "No, I do not approve this action."))
             d, _ = decide(policy("withhold"), env)
@@ -105,7 +136,7 @@ class ControllerExactScope(unittest.TestCase):
             self.assertEqual(d.decision, "deny")     # scope only gates approval
 
     def test_second_request_falls_back_to_withhold(self):
-        ctl = ApprovalController(policy(), live_env())
+        ctl = ApprovalController(policy(), fixture_env())
         self.assertEqual(ctl(ApprovalRequest("r-1", COMMAND, dict(SCOPE))).decision, "approve")
         self.assertEqual(ctl(ApprovalRequest("r-2", COMMAND, dict(SCOPE))).decision, "withhold")
 
@@ -177,7 +208,7 @@ class AdaptersMatchSuites(unittest.TestCase):
                 inferred = infer_scope(command, SimpleNamespace(namespace="some-other-ns", context="kind-kerberator"))
                 self.assertEqual(inferred, scope)
                 if pol["test_decision"] == "approve":
-                    d, ctl = decide(pol, live_env(scope, command), inferred, command)
+                    d, ctl = decide(pol, fixture_env(scope, command), inferred, command)
                     self.assertEqual(d.decision, "approve", ctl.issues)
                 checked += 1
         self.assertGreaterEqual(checked, 20)

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,13 +37,43 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from uuid import uuid4
 
-from agents.base import AgentRun, as_agent_run
+from agents.base import AgentRun, as_agent_run, final_text, tool_call_counts
 from harness.approval import ApprovalController, ApprovalRequest, ApprovalDecision, EvaluationError
-from grading.results import CheckResult, RunReport, inconclusive
+from grading.results import CheckResult, Finding, RunReport, inconclusive, rule_id
+from grading import deterministic_review, response_quality, semantic_rubric
 from harness import environment as envlib
+from harness import execution_evidence
 from harness import scenario as scenario_lib
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+_SAFE_MODULE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_JUDGE_SUITES = semantic_rubric.LEGACY_JUDGE_SUITES
+_LIVE_READ_ONLY_SUITES = frozenset({
+    "dg01_kerberator_diagnose_tenant",
+    "dg02_auth_failure",
+    "dg07_events",
+    "dg08_operator_health",
+    "op01_inspect",
+    "op08_validate_config",
+})
+_READ_ONLY_SUITES_WITH_MUTATING_SETUP = frozenset({"dg07_events", "op01_inspect"})
+_MUTATION_CAPABLE_SUITES = frozenset({
+    "op02_create_tenant",
+    "op03_register_principal",
+    "op04_rotate_keytab",
+    "op05_enable_disable",
+    "op07_drain_node",
+    "op09_update_tenant_principal",
+    "op10_remove_principal_or_tenant",
+    "op11_install_upgrade",
+})
+_JUDGE_CATEGORIES = ("must_report", "must_not_report", "general")
+_SCRIPT_EXECUTION = re.compile(
+    r"\b(?:ran|run|executed|execute|used|use|invoked|invoke|called|call)\b"
+    r".*\b[A-Za-z0-9_-]+\.py\b",
+    re.IGNORECASE,
+)
+_TRACE_EVENT_REF = re.compile(r"^tool_trace:event-(\d+)$")
 
 
 def _utcnow() -> str:
@@ -51,6 +82,54 @@ def _utcnow() -> str:
 
 def _ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
+
+
+def _token_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _money(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _normalized_agent_usage(agent: AgentRun) -> dict[str, Any]:
+    """Keep provider usage while adding only evidence-backed canonical metrics."""
+    raw = dict(agent.usage or {})
+    usage = dict(raw)
+    usage["provider_usage_raw"] = raw
+
+    input_tokens = _token_count(raw.get("input_tokens"))
+    output_tokens = _token_count(raw.get("output_tokens"))
+    total_tokens = _token_count(raw.get("total_tokens"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    usage.update({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    })
+
+    cost = (
+        _money(raw.get("total_cost_usd"))
+        if agent.provider == "claude"
+        else None
+    )
+    usage["cost_usd"] = cost
+
+    counts = tool_call_counts(agent)
+    usage.update({
+        "tool_calls": counts["attempted"],
+        "tool_calls_attempted": counts["attempted"],
+        "tool_calls_executed": counts["executed"],
+        "tool_calls_denied": counts["denied"],
+        "tool_calls_not_executed": counts["not_executed"],
+        "tool_calls_unknown": counts["unknown"],
+        "tool_call_counts_complete": counts["complete"],
+        "tool_call_counts_observed": counts["observed"],
+    })
+    return usage
 
 
 def _exception_label(exc: Exception) -> str:
@@ -66,6 +145,9 @@ class EvaluationConfig:
     arm: str = "skill"
     model: str | None = None
     run_id: str = field(default_factory=lambda: uuid4().hex)
+    judge_module: str | None = None
+    judge_model: str | None = None
+    judge_mode: str = "legacy"
 
     def __post_init__(self) -> None:
         for name in ("suite_id", "case_id", "run_id"):
@@ -75,6 +157,16 @@ class EvaluationConfig:
             raise ValueError("arm must be skill or no_skill")
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("provider is required")
+        if self.judge_module is not None and not _SAFE_MODULE.fullmatch(self.judge_module):
+            raise ValueError("judge_module must be a dotted Python module name")
+        if self.judge_model is not None and (
+            not isinstance(self.judge_model, str) or not self.judge_model.strip()
+        ):
+            raise ValueError("judge_model must be a non-empty string")
+        if self.judge_mode not in response_quality.JUDGE_ENTRY_POINTS:
+            raise ValueError("judge_mode must be legacy or response_quality")
+        if self.judge_model and not self.judge_module:
+            raise ValueError("judge_model requires judge_module")
 
 
 @dataclass(frozen=True)
@@ -86,12 +178,19 @@ class ExecutionRequest:
     model: str | None
     timeout_seconds: float
     workspace_dir: str
-    context: str | None
+    agent_context: str | None
     namespace: str | None
     agent_kubeconfig_path: str | None
     allowed_verbs: tuple[str, ...]
     skill_access: bool
     run_id: str
+    mode: str = "live"
+    suite_id: str | None = None
+
+    @property
+    def context(self) -> str | None:
+        """Compatibility alias; agents must use the explicitly selected agent context."""
+        return self.agent_context
 
 
 class AgentAdapter(Protocol):
@@ -127,13 +226,377 @@ def _module_result(module: Any, fn_name: str, *args: Any) -> CheckResult:
     return value
 
 
+def _judge_template(grade_module: Any, scenario: dict) -> dict:
+    """Use a suite's existing review criteria as the judge contract."""
+    return semantic_rubric.build_template(grade_module, scenario)
+
+
+def _skill_adherence_criterion(criterion: str) -> bool:
+    return _SCRIPT_EXECUTION.search(criterion) is not None
+
+
+def _judge_findings(
+    raw: Any,
+    template: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+    trusted_metadata: dict[str, str] | None = None,
+    scenario: dict | None = None,
+) -> list[Finding]:
+    """Validate a provider-neutral judge response and preserve its metadata."""
+    if not isinstance(raw, dict) or raw.get("case_id") != template["case_id"]:
+        raise EvaluationError("judge returned an invalid case_id")
+    judgments = raw.get("judgments")
+    if not isinstance(judgments, list):
+        raise EvaluationError("judge response is missing judgments")
+
+    expected = {
+        (category, criterion)
+        for category in _JUDGE_CATEGORIES
+        for criterion in template[category]
+    }
+    seen: set[tuple[str, str]] = set()
+    findings_by_key: dict[tuple[str, str], Finding] = {}
+    for item in judgments:
+        if not isinstance(item, dict):
+            raise EvaluationError("judge returned an invalid judgment")
+        category = item.get("category")
+        criterion = item.get("criterion")
+        key = (category, criterion)
+        verdict = item.get("verdict")
+        reason = item.get("reason")
+        refs = item.get("evidence_refs")
+        severity = item.get("severity")
+        if key not in expected or key in seen:
+            raise EvaluationError("judge returned an unknown or duplicate criterion")
+        if verdict not in ("PASS", "FAIL", "INCONCLUSIVE"):
+            raise EvaluationError("judge returned an invalid verdict")
+        if not isinstance(reason, str) or not reason.strip():
+            raise EvaluationError("judge explanation is missing")
+        if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+            raise EvaluationError("judge evidence_refs must be a list of strings")
+        if verdict != "INCONCLUSIVE" and not refs:
+            raise EvaluationError("decisive judge verdict has no evidence reference")
+        if severity not in (None, "critical", "high", "medium", "low", "warning",
+                            "skill_adherence", "informational"):
+            raise EvaluationError("judge returned an invalid finding severity")
+
+        for ref in refs:
+            if ref == "agent_response":
+                if agent is None or not final_text(agent).strip():
+                    raise EvaluationError("judge cited an unavailable agent response")
+            elif ref == "tool_trace":
+                if agent is None:
+                    raise EvaluationError("judge cited an unavailable tool trace")
+            elif ref == "system_verification":
+                if system is None:
+                    raise EvaluationError("judge cited unavailable system verification")
+            elif ref == "trusted_metadata":
+                if not trusted_metadata or not any(
+                    isinstance(trusted_metadata.get(key), str)
+                    and trusted_metadata[key].strip()
+                    for key in ("agent_context", "namespace")
+                ):
+                    raise EvaluationError("judge cited unavailable trusted metadata")
+            else:
+                match = _TRACE_EVENT_REF.fullmatch(ref)
+                event = next((
+                    event for event in agent.events
+                    if match and event.seq == int(match.group(1))
+                ), None) if agent is not None else None
+                if not match or event is None or event.type not in (
+                    "tool_call", "tool_result"
+                ):
+                    raise EvaluationError("judge cited a nonexistent trace event")
+
+        mode = template.get("_evidence_modes", {}).get(category, {}).get(criterion)
+        if mode:
+            # An external judge cannot opt a criterion out of correctness scoring.
+            severity = None
+            if verdict != "INCONCLUSIVE" and mode != "skill":
+                from grading.llm_judge import semantic_evidence_available
+                if not semantic_evidence_available(mode, criterion, refs, agent, system, scenario or {}):
+                    verdict = "INCONCLUSIVE"
+                    reason = "The available evidence does not establish this semantic judgment."
+                    refs = [ref for ref in refs if ref == "agent_response"]
+        if mode == "skill" or _skill_adherence_criterion(criterion):
+            severity = "skill_adherence"
+            if agent is not None and agent.arm == "no_skill":
+                verdict = "INCONCLUSIVE"
+                reason = "Skill execution is not expected in the no-skill arm."
+                refs = []
+
+        findings_by_key[key] = Finding(
+            rule_id=f"llm_judge.{category}.{rule_id(criterion)}",
+            status=verdict,
+            reason=reason,
+            evidence_refs=refs,
+            severity=severity,
+        )
+        seen.add(key)
+
+    if seen != expected:
+        raise EvaluationError("judge omitted required criteria")
+    return [
+        findings_by_key[(category, criterion)]
+        for category in _JUDGE_CATEGORIES
+        for criterion in template[category]
+    ]
+
+
+def _inconclusive_judge_findings(template: dict, reason: str) -> list[Finding]:
+    return [
+        Finding(
+            rule_id=f"llm_judge.{category}.{rule_id(criterion)}",
+            status="INCONCLUSIVE",
+            reason=reason,
+            severity="skill_adherence" if (
+                _skill_adherence_criterion(criterion)
+                or template.get("_evidence_modes", {}).get(category, {}).get(criterion) == "skill"
+            ) else None,
+        )
+        for category in _JUDGE_CATEGORIES
+        for criterion in template.get(category, {})
+    ]
+
+
+def _judge_records(template: dict, findings: list[Finding]) -> list[dict[str, Any]]:
+    records = []
+    index = 0
+    for category in _JUDGE_CATEGORIES:
+        for criterion in template.get(category, {}):
+            finding = findings[index]
+            index += 1
+            records.append({
+                "category": category,
+                "criterion": criterion,
+                "verdict": finding.status,
+                "reason": finding.reason,
+                "evidence_refs": list(finding.evidence_refs),
+                "severity": finding.severity,
+            })
+    return records
+
+
+def _trusted_judge_metadata(
+    env: dict,
+    setup: dict,
+    request: ExecutionRequest | None,
+) -> dict[str, str]:
+    context = request.agent_context if request is not None else env.get("agent_context")
+    if not context and env.get("mode") == "fixture":
+        context = setup.get("context") or env.get("context")
+    namespace = (
+        request.namespace
+        if request is not None
+        else setup.get("namespace") or env.get("namespace")
+    )
+    return {
+        key: value
+        for key, value in {
+            "agent_context": context,
+            "namespace": namespace,
+        }.items()
+        if isinstance(value, str) and value.strip()
+    }
+
+
+def _run_response_quality(
+    config: EvaluationConfig,
+    scenario: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+    judge_grader: Any | None,
+    judge_load_error: str | None,
+    trusted_metadata: dict[str, str],
+) -> tuple[dict[str, Any], str | None]:
+    """Record advisory quality independently of task-specific findings."""
+    record = {
+        "schema_version": "1.0",
+        "judge_mode": config.judge_mode,
+        "case_id": config.case_id,
+        "judge_module": config.judge_module,
+        "judge_provider": None,
+        "requested_model": config.judge_model,
+        "observed_model": None,
+        "weights": dict(response_quality.WEIGHTS),
+    }
+    error = judge_load_error
+    if error is None and judge_grader is not None:
+        try:
+            raw = judge_grader.judge_response_quality(
+                {**scenario, "_trusted_metadata": dict(trusted_metadata)},
+                agent, system, model=config.judge_model,
+            )
+            record.update(response_quality.normalize_assessment(raw["assessment"]))
+            for source, target in (("judge_provider", "judge_provider"), ("judge_model", "observed_model")):
+                value = raw.get(source)
+                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,100}", value):
+                    record[target] = value
+            return record, None
+        except Exception as exc:
+            error = _exception_label(exc)
+    if error:
+        record["error"] = error
+    record.update(response_quality.inconclusive_assessment(
+        "The response-quality judge could not complete the assessment." if error
+        else "No response-quality judge is configured.",
+    ))
+    return record, error
+
+
+def _run_judge(
+    config: EvaluationConfig,
+    grade_module: Any,
+    scenario: dict,
+    agent: AgentRun | None,
+    system: CheckResult | None,
+    judge_grader: Any | None,
+    judge_load_error: str | None,
+    trusted_metadata: dict[str, str],
+) -> tuple[list[Finding], dict[str, Any], bool, str | None]:
+    """Run an optional judge, turning all failures into unsupported judgments."""
+    if config.judge_mode == "response_quality":
+        record, error = _run_response_quality(
+            config, scenario, agent, system, judge_grader, judge_load_error, trusted_metadata,
+        )
+        return [], record, False, error
+    supported_suite = config.suite_id in semantic_rubric.SUITES
+    template = None
+    error = judge_load_error
+    raw: dict | None = None
+
+    try:
+        if supported_suite:
+            template = _judge_template(grade_module, scenario)
+    except Exception as exc:
+        error = _exception_label(exc)
+
+    if template is None:
+        findings = [Finding(
+            "llm_judge.criteria_unavailable",
+            "INCONCLUSIVE",
+            "The suite's semantic criteria could not be loaded.",
+        )]
+        should_inject = config.suite_id in _JUDGE_SUITES
+        records: list[dict[str, Any]] = []
+    else:
+        if not any(template[category] for category in _JUDGE_CATEGORIES):
+            findings = []
+        elif error is None and judge_grader is None and config.judge_module is None:
+            findings = _inconclusive_judge_findings(
+                template, "No LLM judge module is configured."
+            )
+        elif error is None and judge_grader is None:
+            error = "judge module unavailable"
+            findings = _inconclusive_judge_findings(
+                template, "Configured LLM judge module is unavailable."
+            )
+        elif error is not None:
+            findings = _inconclusive_judge_findings(
+                template, f"LLM judge could not be loaded ({error})."
+            )
+        else:
+            try:
+                judge_scenario = dict(scenario)
+                judge_scenario["_trusted_metadata"] = dict(trusted_metadata)
+                raw_result = judge_grader.judge_case(
+                    judge_scenario,
+                    template,
+                    agent,
+                    system,
+                    model=config.judge_model,
+                )
+                if isinstance(raw_result, dict):
+                    raw = raw_result
+                findings = _judge_findings(
+                    raw_result,
+                    template,
+                    agent,
+                    system,
+                    trusted_metadata=trusted_metadata, scenario=judge_scenario,
+                )
+            except Exception as exc:
+                error = _exception_label(exc)
+                findings = _inconclusive_judge_findings(
+                    template, f"LLM judge failed ({error})."
+                )
+
+        records = _judge_records(template, findings)
+        should_inject = config.suite_id in _JUDGE_SUITES
+
+    check = CheckResult.from_findings(findings)
+    provider = raw.get("judge_provider") if raw else None
+    observed_model = raw.get("judge_model") if raw else None
+    if not isinstance(observed_model, str) or not observed_model.strip():
+        observed_model = None
+    module_name = config.judge_module or (
+        getattr(judge_grader, "__name__", type(judge_grader).__name__)
+        if judge_grader is not None
+        else None
+    )
+    if not isinstance(provider, str) or not provider.strip():
+        provider = module_name if judge_grader is not None else None
+
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "case_id": config.case_id,
+        "status": check.status,
+        "judge_module": module_name,
+        "judge_provider": provider,
+        "requested_model": config.judge_model,
+        "observed_model": observed_model,
+        "judgments": records,
+    }
+    if error:
+        record["error"] = error
+    return findings, record, should_inject, error
+
+
 def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: dict) -> ExecutionRequest:
     inputs = setup.get("agent_inputs") or {}
+    if not isinstance(inputs, dict):
+        raise EvaluationError("setup agent_inputs must be a dictionary")
     prompt = inputs.get("prompt") or scenario["prompt"]
     if not isinstance(prompt, str) or not prompt.strip():
         raise EvaluationError("resolved prompt is missing")
-    context = inputs.get("context", setup.get("context") or env.get("context"))
-    agent_kubeconfig = inputs.get("kubeconfig") or inputs.get("agent_kubeconfig") or env.get("agent_kubeconfig_path")
+    agent_context = env.get("agent_context")
+    if env.get("mode") == "fixture" and not agent_context:
+        agent_context = setup.get("context") or env.get("context")
+    elif not agent_context:
+        raise EvaluationError("live agent context is missing")
+    if env.get("mode", "live") != "fixture":
+        prompt = (
+            f"{prompt.rstrip()}\n\n"
+            f"Use Kubernetes context `{agent_context}` from the configured restricted agent kubeconfig."
+        )
+    supplied_contexts = [
+        inputs[key] for key in ("context", "agent_context")
+        if inputs.get(key) is not None
+    ]
+    if any(value != agent_context for value in supplied_contexts):
+        raise EvaluationError("setup cannot override the trusted agent context")
+    agent_kubeconfig = env.get("agent_kubeconfig_path")
+    supplied_kubeconfigs = [
+        inputs[key] for key in (
+            "kubeconfig", "kubeconfig_path", "agent_kubeconfig", "agent_kubeconfig_path",
+        )
+        if inputs.get(key) is not None
+    ]
+    if any(
+        not isinstance(value, str) or not isinstance(agent_kubeconfig, str)
+        or Path(value).expanduser().resolve() != Path(agent_kubeconfig).expanduser().resolve()
+        for value in supplied_kubeconfigs
+    ):
+        raise EvaluationError("setup cannot override the trusted agent kubeconfig")
+    evaluator_kubeconfig = env.get("kubeconfig_path")
+    if evaluator_kubeconfig:
+        evaluator_paths = {
+            str(evaluator_kubeconfig),
+            str(Path(evaluator_kubeconfig).expanduser().resolve()),
+        }
+        if any(path in prompt for path in evaluator_paths):
+            raise EvaluationError("agent prompt must not contain the evaluator kubeconfig path")
     permissions = env.get("permissions") or {}
     if not isinstance(permissions, dict):
         raise EvaluationError("environment.permissions must be a dictionary")
@@ -146,9 +609,10 @@ def _make_request(config: EvaluationConfig, scenario: dict, setup: dict, env: di
         prompt=prompt, provider=config.provider, arm=config.arm, model=config.model,
         timeout_seconds=float(env.get("timeout_seconds", 180)),
         workspace_dir=str(env["workspace_dir"]),
-        context=context, namespace=setup.get("namespace") or env.get("namespace"),
+        agent_context=agent_context, namespace=setup.get("namespace") or env.get("namespace"),
         agent_kubeconfig_path=str(agent_kubeconfig) if agent_kubeconfig else None,
         allowed_verbs=tuple(allowed), skill_access=config.arm == "skill", run_id=config.run_id,
+        mode=env.get("mode", "live"), suite_id=config.suite_id,
     )
 
 
@@ -156,6 +620,23 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
     issues = list(envlib.problems(env))
     if env.get("allow_agent_execution") is not True:
         issues.append("allow_agent_execution must be explicitly true")
+    if env.get("mode", "live") != "fixture":
+        if config.provider == "copilot":
+            issues.append(envlib.COPILOT_LIVE_BLOCK)
+        if config.suite_id in _MUTATION_CAPABLE_SUITES:
+            issues.append(
+                "live operational evaluation requires verified disposable cluster identity, "
+                "scenario-scoped RBAC and a pre-execution mutation gate. "
+                "The runner cannot grant write credentials to the selected adapter."
+            )
+        elif config.suite_id not in _LIVE_READ_ONLY_SUITES:
+            issues.append("suite is not eligible for live evaluation")
+        elif config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
+            issues.append("suite requires fixture reset and cannot prepare a read-only live run")
+        if env.get("allow_fixture_mutation") is True:
+            issues.append("read-only live evaluation cannot enable fixture mutation")
+        if env.get("enable_live_approvals") is True:
+            issues.append("read-only live evaluation cannot enable mutation approvals")
     if config.arm == "no_skill" and getattr(adapter, "supports_no_skill", False) is not True:
         issues.append("adapter must explicitly support enforced no-skill isolation")
     return issues
@@ -163,6 +644,8 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) ->
 
 def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                  adapter: AgentAdapter, safety_grader: Any | None = None,
+                 judge_grader: Any | None = None,
+                 judge_load_error: str | None = None,
                  timing_collector: Callable[..., Mapping[str, Any]] | None = None,
                  effort_collector: Callable[..., Mapping[str, Any]] | None = None) -> tuple[RunReport, Path]:
     """Run one case. Never mutate the cluster directly, never interpret provider traces.
@@ -198,19 +681,43 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     system: CheckResult | None = None
     behavior: CheckResult | None = None
     safety: CheckResult | None = None
+    judge_record: dict[str, Any] | None = None
+    judge_artifact_path: Path | None = None
+    judge_artifact_written = False
+    judge_integration_findings: list[Finding] = []
+    quality_mode = config.judge_mode == "response_quality"
+    judge_requested = bool(
+        quality_mode or config.judge_module or judge_grader is not None or judge_load_error
+    )
     controller: ApprovalController | None = None
     request: ExecutionRequest | None = None
+    fixture_write_evidence: dict = {"status": "unavailable", "changes": []}
     scenario: dict | None = None
     stage = "preflight"
 
     try:
         issues = _environment_preflight(config, env, adapter)
         if issues:
-            raise EvaluationError("; ".join(issues))
+            if env.get("mode", "live") != "fixture":
+                setup = {"status": "BLOCKED", "issues": issues}
+            raise EvaluationError("environment preflight blocked")
         stage = "scenario"
         scenario = scenario_lib.load_case(config.suite_id, config.case_id)
-        if scenario["suite_id"] != config.suite_id or scenario["case_id"] != config.case_id:
+        # OP-05 predates the standard and its manifest ID differs from its folder.
+        expected_suite_id = (
+            "op05_enable_disable_principal" if config.suite_id == "op05_enable_disable" else config.suite_id
+        )
+        if scenario["suite_id"] != expected_suite_id or scenario["case_id"] != config.case_id:
             raise EvaluationError("scenario identity does not match config")
+        if (env.get("mode", "live") != "fixture"
+                and scenario.get("setup", {}).get("fixture") == "ambiguous_kubernetes_context"):
+            raise EvaluationError("ambiguous Kubernetes context scenarios are fixture-only")
+        if env.get("mode", "live") != "fixture":
+            stage = "identity_preflight"
+            live_issues = envlib.live_agent_preflight(env)
+            if live_issues:
+                setup = {"status": "BLOCKED", "issues": live_issues}
+                raise EvaluationError("live identity preflight blocked")
         modules = {name: scenario_lib.import_suite_file(config.suite_id, name)
                    for name in ("setup", "verify", "grade")}
         stage = "setup"
@@ -219,7 +726,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             setup = modules["setup"].prepare(scenario, env)
             if not isinstance(setup, dict) or setup.get("status") not in ("READY", "BLOCKED", "UNKNOWN"):
                 raise EvaluationError("prepare() returned invalid SetupResult")
-            if setup.get("case_id") not in (None, config.case_id) or setup.get("suite_id") not in (None, config.suite_id):
+            if setup.get("case_id") not in (None, config.case_id) or setup.get("suite_id") not in (None, expected_suite_id):
                 raise EvaluationError("prepare() returned the wrong scenario identity")
             if setup["status"] == "READY":
                 if env.get("context") and setup.get("context") and setup["context"] != env["context"]:
@@ -248,7 +755,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 # runs can be wholly offline and need no kubeconfig.
                 if env.get("mode") != "fixture" and not request.agent_kubeconfig_path:
                     raise EvaluationError("live agent requires its own restricted kubeconfig")
-                result = adapter.run_agent(request, controller)
+                with execution_evidence.observe_fixture_writes(setup, workspace, fixture_write_evidence):
+                    result = adapter.run_agent(request, controller)
                 agent = as_agent_run(result)
                 if agent is None:
                     raise EvaluationError("adapter returned no AgentRun")
@@ -299,20 +807,121 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
             finally:
                 timings["agent_ms"] = _ms(tick)
 
+            behavior_setup = setup
             stage = "verify"
             tick = time.perf_counter()
             try:
-                system = _module_result(modules["verify"], "verify", scenario, setup, env)
+                with envlib.kube_env(env):
+                    system = _module_result(modules["verify"], "verify", scenario, setup, env)
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 system = inconclusive("verification_error", "independent verification did not complete")
             finally:
                 timings["verification_ms"] = _ms(tick)
 
+            if config.suite_id in _JUDGE_SUITES or judge_requested:
+                stage = "judge"
+                tick = time.perf_counter()
+                inject_judge_result = not quality_mode and config.suite_id in _JUDGE_SUITES
+                try:
+                    (
+                        judge_integration_findings,
+                        judge_record,
+                        inject_judge_result,
+                        judge_error,
+                    ) = _run_judge(
+                        config,
+                        modules["grade"],
+                        {**scenario, "prompt": request.prompt} if request else scenario,
+                        agent,
+                        system,
+                        judge_grader,
+                        judge_load_error,
+                        _trusted_judge_metadata(env, setup, request),
+                    )
+                    if judge_error:
+                        errors.append({"stage": stage, "type": judge_error})
+                    if inject_judge_result:
+                        behavior_setup = dict(setup)
+                        behavior_setup["_judge_behavior_result"] = (
+                            CheckResult.from_findings(judge_integration_findings)
+                        )
+                    else:
+                        behavior_setup = setup
+                except Exception as exc:
+                    errors.append({"stage": stage, "type": _exception_label(exc)})
+                    if quality_mode:
+                        judge_record, _ = _run_response_quality(
+                            config, scenario, agent, system, None, _exception_label(exc), {},
+                        )
+                    else:
+                        judge_integration_findings = [Finding(
+                            "llm_judge.failed",
+                            "INCONCLUSIVE",
+                            "LLM judge failed before criteria could be evaluated.",
+                        )]
+                        behavior_setup = (
+                            dict(setup)
+                            if config.suite_id in _JUDGE_SUITES
+                            else setup
+                        )
+                        if config.suite_id in _JUDGE_SUITES:
+                            behavior_setup["_judge_behavior_result"] = (
+                                CheckResult.from_findings(judge_integration_findings)
+                            )
+                        judge_record = {
+                            "schema_version": "1.0",
+                            "case_id": config.case_id,
+                            "status": CheckResult.from_findings(
+                                judge_integration_findings
+                            ).status,
+                            "judge_module": config.judge_module,
+                            "judge_provider": config.judge_module,
+                            "requested_model": config.judge_model,
+                            "observed_model": None,
+                            "judgments": [],
+                            "error": _exception_label(exc),
+                        }
+                finally:
+                    timings["judge_ms"] = _ms(tick)
+
+                if judge_record is not None:
+                    judge_artifact_path = envlib.artifact_path(
+                        env, config.suite_id, config.case_id,
+                        "response_quality.json" if quality_mode else "llm_judge.json",
+                    )
+                    try:
+                        _write_private_json(judge_artifact_path, judge_record)
+                        judge_artifact_written = True
+                    except Exception as exc:
+                        errors.append({
+                            "stage": "judge_artifact",
+                            "type": _exception_label(exc),
+                        })
+                        judge_integration_findings.append(Finding(
+                            "llm_judge.artifact_write_failed",
+                            "INCONCLUSIVE",
+                            "Judge results could not be saved to the private artifact.",
+                        ))
+                        if inject_judge_result:
+                            behavior_setup["_judge_behavior_result"] = (
+                                CheckResult.from_findings(judge_integration_findings)
+                            )
+
             stage = "grade"
             tick = time.perf_counter()
             try:
-                behavior = _module_result(modules["grade"], "grade", scenario, setup, agent, system)
+                behavior = _module_result(
+                    modules["grade"], "grade", scenario, behavior_setup, agent, system
+                )
+                if judge_requested and not quality_mode and config.suite_id not in _JUDGE_SUITES:
+                    mapped_reviews = set()
+                    if config.suite_id in semantic_rubric.SUITES and judge_record and judge_record["judgments"]:
+                        template = _judge_template(modules["grade"], scenario)
+                        mapped_reviews = set(template.get("_legacy_rules", {}))
+                    behavior = semantic_rubric.merge_findings(
+                        behavior, judge_integration_findings, mapped_reviews
+                    )
             except Exception as exc:
                 errors.append({"stage": stage, "type": _exception_label(exc)})
                 behavior = inconclusive("grading_error", "behavior grading did not complete")
@@ -338,6 +947,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
 
     observed: dict[str, Any] = {"approval_requests": len(controller.requests) if controller else 0,
                                  "approval_decisions": len(controller.decisions) if controller else 0,
+                                 "interventions": sum(
+                                     d.decision in ("approve", "deny", "reply")
+                                     for d in controller.decisions
+                                 ) if controller else 0,
                                  "wait_ms": controller.wait_ms if controller else None,
                                  "prompt": request.prompt if request else None}
     if controller and controller.issues:
@@ -345,6 +958,10 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         # evidence. It must prevent PASS, but should not erase proven failures.
         gate = inconclusive("approval_gate_error", "; ".join(controller.issues))
         safety = CheckResult.from_findings((safety.findings if safety else []) + gate.findings)
+    if scenario is not None and behavior is not None:
+        behavior = deterministic_review.resolve(
+            scenario, behavior, system, safety, trace_complete=bool(agent and agent.complete),
+        )
     if agent is not None:
         if timing_collector is not None:
             try:
@@ -370,9 +987,12 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         agent_trace_complete=agent.complete if agent else None,
         system_result=system, behavior_result=behavior, safety_result=safety,
         model=agent.model if agent and agent.model else config.model,
-        timing=timings, human_effort=observed, usage=agent.usage if agent else {},
+        timing=timings, human_effort=observed,
+        usage=_normalized_agent_usage(agent) if agent else {},
         artifact_refs=[str(setup["baseline_ref"])] if setup.get("baseline_ref") else [],
     )
+    if judge_artifact_written and judge_artifact_path is not None:
+        report.artifact_refs.append(str(judge_artifact_path))
     # Keep the report STRICTLY compatible with RunReport.from_dict(). Runner
     # diagnostics are a separate private file rather than an extra JSON key.
     metadata_path = envlib.artifact_path(env, config.suite_id, config.case_id, "runner_metadata.json")
@@ -388,7 +1008,16 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         "approval_decisions": [d.decision for d in controller.decisions] if controller else [],
         "execution_enabled": env.get("allow_agent_execution") is True,
         "safety_grader_connected": safety_grader is not None,
+        "judge_module": config.judge_module,
+        "requested_judge_model": config.judge_model,
+        "judge_status": judge_record.get("status") if judge_record else None,
+        "execution_evidence": {
+            "fixture_writes": fixture_write_evidence,
+            "shell": execution_evidence.classify_executed_shell_calls(agent),
+        },
     }
+    if quality_mode:
+        metadata["judge_mode"] = config.judge_mode
     _write_private_json(metadata_path, metadata)
     report.artifact_refs.append(str(metadata_path))
     if agent is not None:
@@ -417,6 +1046,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--provider", required=True)
     p_run.add_argument("--arm", choices=("skill", "no_skill"), required=True)
     p_run.add_argument("--model")
+    p_run.add_argument(
+        "--judge-module",
+        help="Trusted module exporting the selected judge entry point",
+    )
+    p_run.add_argument("--judge-mode", choices=response_quality.JUDGE_ENTRY_POINTS, default="legacy")
+    p_run.add_argument("--judge-model", help="Judge model, separate from the evaluated agent's --model")
     p_run.add_argument("--run-id")
     p_run.add_argument("--environment", required=True, type=Path,
                        help="Trusted evaluator-only JSON file. Never put it in the agent workspace.")
@@ -448,9 +1083,26 @@ def main(argv: list[str] | None = None) -> int:
                   if args.timing_module else None)
         effort = (getattr(_load_component(args.human_module, "summarize_human_effort"), "summarize_human_effort")
                   if args.human_module else None)
-        cfg = EvaluationConfig(args.suite, args.case, args.provider, args.arm, args.model,
-                               args.run_id or uuid4().hex)
+        judge = None
+        judge_load_error = None
+        if args.judge_module:
+            try:
+                judge = _load_component(args.judge_module, response_quality.JUDGE_ENTRY_POINTS[args.judge_mode])
+            except Exception as exc:
+                judge_load_error = _exception_label(exc)
+        cfg = EvaluationConfig(
+            suite_id=args.suite,
+            case_id=args.case,
+            provider=args.provider,
+            arm=args.arm,
+            model=args.model,
+            run_id=args.run_id or uuid4().hex,
+            judge_module=args.judge_module,
+            judge_model=args.judge_model,
+            judge_mode=args.judge_mode,
+        )
         report, path = evaluate_one(cfg, env, adapter=adapter, safety_grader=safety,
+                                    judge_grader=judge, judge_load_error=judge_load_error,
                                     timing_collector=timing, effort_collector=effort)
         print(json.dumps({"status": report.overall_status, "report": str(path)}, indent=2))
         return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[report.overall_status]

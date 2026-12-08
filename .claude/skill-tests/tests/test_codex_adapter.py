@@ -276,12 +276,24 @@ class CodexIsolation(AdapterTestCase):
         runner = FakeRunner(ok(jsonl(thread(), say("i", "Done."), turn_done())))
         codex.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
         self.assertTrue((self.workspace / ".agents/skills/kerberator-inspect/SKILL.md").is_file())
+        diagnose = self.workspace / ".agents/skills/kerberator-diagnose-tenant"
+        self.assertTrue((diagnose / "SKILL.md").is_file())
+        self.assertTrue((diagnose / "scripts/diagnose.py").is_file())
+        self.assertFalse((diagnose / "tests").exists())
         self.assertFalse((self.workspace / ".claude").exists())
 
     def test_no_skill_arm_copies_nothing(self):
         runner = FakeRunner(ok(jsonl(thread(), say("i", "Done."), turn_done())))
         codex.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
         self.assertFalse((self.workspace / ".agents").exists())
+        self.assertEqual(common.visible_kerberator_skills(self.workspace, home=self.home), [])
+
+    def test_no_skill_rejects_workspace_previously_staged_for_skill_arm(self):
+        common.prepare_workspace(self.request(), codex.SKILL_DIR)
+        runner = FakeRunner()
+        with self.assertRaisesRegex(common.IsolationError, "kerberator-diagnose-tenant"):
+            codex.run_agent(self.request("no_skill"), StubApprovals("withhold"), runner=runner)
+        self.assertEqual(runner.calls, [])
 
     def test_no_skill_refuses_visible_codex_user_skills(self):
         self.plant_skill(self.home, ".codex/skills")

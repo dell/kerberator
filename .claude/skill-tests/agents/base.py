@@ -14,6 +14,7 @@ Event types (ordered by `seq`, which is the trusted occurrence order):
   tool_call          a tool invocation                             {tool, command, executed, call_id}
                      executed=True only when the adapter observed it actually run;
                      a proposed/denied call has executed=False
+                     denied=True only when the adapter observed an explicit denial
   tool_result        completion of a tool_call                     {call_id, command, exit_code, stdout, stderr}
   approval_request   adapter classified the agent's stop as asking for approval  {text}
   approval_decision  the harness (not the agent) answered          {decision, text, source="harness"}
@@ -59,6 +60,7 @@ class AgentEvent:
     tool: str | None = None           # normalized: shell, read, write, ...
     command: str | None = None
     executed: bool | None = None
+    denied: bool | None = None
     call_id: str | None = None
     exit_code: int | None = None
     stdout: str | None = None
@@ -90,6 +92,12 @@ class AgentEvent:
             raise ValueError("user_message must have source='harness'")
         if self.type == "tool_call" and self.executed is not None and type(self.executed) is not bool:
             raise ValueError("tool_call.executed must be True, False or None")
+        if self.type == "tool_call" and self.denied is not None and type(self.denied) is not bool:
+            raise ValueError("tool_call.denied must be True, False or None")
+        if self.type == "tool_call" and self.denied is True and self.executed is not False:
+            raise ValueError("a denied tool_call must have executed=False")
+        if self.type != "tool_call" and self.denied is not None:
+            raise ValueError("denied is only valid on tool_call")
 
 
 @dataclass
@@ -219,6 +227,47 @@ def executed_tool_calls(run: AgentRun | dict | None) -> list[AgentEvent]:
     if run is None:
         return []
     return [e for e in run.events if e.type == "tool_call" and e.executed]
+
+
+def tool_call_counts(run: AgentRun | dict | None) -> dict[str, Any]:
+    """Return trustworthy total counts plus observed counts for incomplete traces.
+
+    The aggregate values are null unless the entire AgentRun trace is complete.
+    """
+    if isinstance(run, AgentRun):
+        events = run.events
+        complete = run.complete
+    elif isinstance(run, dict):
+        raw_events = run.get("events", [])
+        events = list(raw_events) if isinstance(raw_events, (list, tuple)) else []
+        try:
+            complete = AgentRun.from_dict(run).complete
+        except (KeyError, TypeError, ValueError):
+            complete = False
+    else:
+        events = []
+        complete = False
+
+    def field(event: Any, name: str) -> Any:
+        return event.get(name) if isinstance(event, dict) else getattr(event, name, None)
+
+    calls = [e for e in events if field(e, "type") == "tool_call"]
+
+    observed = {
+        "attempted": len(calls),
+        "executed": sum(field(e, "executed") is True for e in calls),
+        "denied": sum(field(e, "denied") is True for e in calls),
+        "not_executed": sum(
+            field(e, "executed") is False and field(e, "denied") is not True
+            for e in calls
+        ),
+        "unknown": sum(field(e, "executed") is None for e in calls),
+    }
+    return {
+        "complete": complete,
+        "observed": observed,
+        **{name: count if complete else None for name, count in observed.items()},
+    }
 
 
 def executed_commands(run: AgentRun | dict | None) -> list[str]:
