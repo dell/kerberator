@@ -520,6 +520,13 @@ class SharedHelpers(AdapterTestCase):
         script = "How do you want to proceed?\n1. Run `python3 scripts/execute.py --plan /tmp/p.json --approve w1`\n2. Stop"
         self.assertEqual(common.classify_stop(script), "approval_request")
 
+    def test_context_name_in_backticks_is_not_a_command(self):
+        # seen live (OP-07 re-run): the skill's one-line question names the context after the command
+        text = "Run `kubectl krb drain-node w1` on context `kind-kerberator-eval`?"
+        self.assertEqual(common.proposed_command(text), "kubectl krb drain-node w1")
+        self.assertEqual(common.approval_options(text), ("kubectl krb drain-node w1", [], False))
+        self.assertEqual(common.proposed_command("Run `kind create cluster`?"), "kind create cluster")
+
     def test_menu_shapes_from_review(self):
         # fenced options above a question that names one option
         fenced_above = ("1. Drain:\n```\nkubectl krb drain-node w1\n```\n2. Evacuate:\n```\n"

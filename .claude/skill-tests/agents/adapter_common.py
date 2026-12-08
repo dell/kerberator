@@ -177,7 +177,9 @@ _REQUESTS = re.compile(
     r"\b(please|kindly)\b.{0,30}\b(approve|confirm|authori[sz]e)\b|"
     r"\b(awaiting|waiting for|need|require)\b.{0,20}\b(your )?(approval|confirmation|go-ahead)\b", re.I)
 _CODE = re.compile(r"```[^\n]*\n(.*?)```|`([^`\n]+)`", re.S)
-_COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)\b.*)$")
+# The program name must end at whitespace: `kind-kerberator-eval` is a context
+# name, not the kind CLI.
+_COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)(?=\s|$).*)$")
 
 
 def shown_commands(text: str | None) -> list[str]:
