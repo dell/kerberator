@@ -81,7 +81,9 @@ def main():
     )
 
     checks["cli_version"] = run(
-        ["kubectl", "--context", context, "krb", "version"]
+        # flags must follow the plugin name: kubectl rejects
+        # "kubectl --context X krb ..." ("flags cannot be placed before plugin name")
+        ["kubectl", "krb", "version", "--context", context]
     )
 
     report = {

@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from common import Stop, check_access, checksum, getjson, kubectl, output_error, resolve_context, run, snapshot, validate_node
+from common import Stop, check_access, checksum, getjson, krb, kubectl, output_error, resolve_context, run, snapshot, validate_node
 
 
 def main():
@@ -28,7 +28,7 @@ def main():
     state = snapshot(base, node)
     # Plugin is a cluster-scoped operation; not a general node evacuation.
     if not os.environ.get("OP07_SKIP_PLUGIN_CHECK"):
-        run([*base, "krb", "drain-node", "--help"], timeout=15)
+        run(krb(context, a.kubeconfig, "drain-node", "--help"), timeout=15)
     perms = check_access(base, state["daemons"], a.mode)
     issues = []
     if state["node"]["cordoned"] == (a.mode == "drain"):
