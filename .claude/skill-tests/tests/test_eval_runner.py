@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -649,6 +650,23 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(runner._JUDGE_SUITES, {
             "dg01_kerberator_diagnose_tenant", "dg02_auth_failure",
         })
+
+    def test_judge_config_problem_blocks_before_the_agent_runs(self):
+        seen = {}
+
+        def issues(judge_model, *, agent_provider=None, agent_model=None):
+            seen.update(judge_model=judge_model, agent_provider=agent_provider, agent_model=agent_model)
+            return ["the Claude judge requires an explicit --judge-model"]
+
+        judge = types.SimpleNamespace(judge_case=lambda *a, **k: None, judge_config_issues=issues)
+        report, path = self.evaluate_with_judge(judge=judge, agent_model='claude-opus-5-5')
+        self.assertNotEqual(report.overall_status, 'PASS')
+        self.assertEqual((self.adapter.called, self.suite.prepares), (0, 0))
+        self.assertEqual(seen, {'judge_model': 'requested-judge-model', 'agent_provider': 'mock',
+                                'agent_model': 'claude-opus-5-5'})
+        self.assertEqual(report.setup_status, 'BLOCKED')     # reason visible in fixture mode too
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('judge: the Claude judge requires an explicit --judge-model', metadata['setup_issues'])
 
     def test_live_gate_blocks_unsafe_setup_and_operational_execution(self):
         self.env.update(mode="live", allow_fixture_mutation=True,
