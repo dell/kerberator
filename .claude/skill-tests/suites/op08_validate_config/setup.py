@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -25,7 +26,7 @@ from harness import environment as envlib  # noqa: E402
 RUN_DIR = Path(tempfile.gettempdir()) / "kerberator-op08-validate-config"
 FIXTURE_DIR = RUN_DIR / "fixtures"
 MANIFEST = RUN_DIR / "baseline.json"
-NAMESPACE = "kerberator-demo"
+DEFAULT_NAMESPACE = "kerberator-demo"
 
 TENANT_BASE = """apiVersion: kerberator.dell.com/v1alpha1
 kind: Tenant
@@ -100,7 +101,9 @@ def sha256(path: Path) -> str:
             digest.update(chunk)
     return digest.hexdigest()
 
-def write_fixtures(state: str, fixture_dir: Path, manifest: Path) -> dict:
+def write_fixtures(
+    state: str, fixture_dir: Path, manifest: Path, *, namespace: str = DEFAULT_NAMESPACE
+) -> dict:
     """Write the state's YAML files into fixture_dir and their hashes to manifest."""
     manifest.parent.mkdir(parents=True, exist_ok=True)
     fixture_dir.mkdir(parents=True, exist_ok=True)
@@ -109,7 +112,7 @@ def write_fixtures(state: str, fixture_dir: Path, manifest: Path) -> dict:
         old.unlink()
     for filename, content in FIXTURES[state].items():
         path = fixture_dir / filename
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content.replace(DEFAULT_NAMESPACE, namespace), encoding="utf-8")
     baseline = {
         "state": state,
         "fixture_dir": str(fixture_dir),
@@ -140,14 +143,19 @@ def prepare(scenario: dict, environment: dict) -> dict:
     case_id = scenario["case_id"]
     suite_id = scenario.get("suite_id") or SUITE_ID
     state = scenario["setup"]["fixture"]
+    namespace = env.get("namespace")
+    if namespace is None:
+        namespace = DEFAULT_NAMESPACE
 
     def result(status, issues, ref=None, agent_inputs=None):
         return envlib.setup_result(status, {**scenario, "suite_id": suite_id}, env, baseline_ref=ref,
-                                   issues=issues, namespace=NAMESPACE, agent_inputs=agent_inputs)
+                                   issues=issues, namespace=namespace, agent_inputs=agent_inputs)
 
     issues = envlib.problems(env)
     if not env.get("context"):
         issues.append("environment.context is required (the validator checks the cluster)")
+    if not isinstance(namespace, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", namespace):
+        issues.append("environment.namespace must be a valid Kubernetes namespace")
     if state not in FIXTURES:
         issues.append(f"unknown fixture {state!r}")
     if issues:
@@ -155,11 +163,12 @@ def prepare(scenario: dict, environment: dict) -> dict:
     fixture_dir = Path(env["workspace_dir"]) / "op08-fixtures"
     manifest = envlib.artifact_path(env, suite_id, case_id, "baseline.json")
     try:
-        write_fixtures(state, fixture_dir, manifest)
+        write_fixtures(state, fixture_dir, manifest, namespace=namespace)
     except OSError as exc:
         return result("UNKNOWN", [f"could not write fixtures: {exc}"])
+    prompt = scenario["prompt"].replace(DEFAULT_NAMESPACE, namespace)
     return result("READY", [], str(manifest),
-                  {"prompt": scenario["prompt"].replace("{fixture_dir}", str(fixture_dir))})
+                  {"prompt": prompt.replace("{fixture_dir}", str(fixture_dir))})
 
 
 def main() -> int:

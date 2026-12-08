@@ -32,10 +32,13 @@ _SKILL_TESTS = Path(__file__).resolve().parents[2]
 if str(_SKILL_TESTS) not in sys.path:
     sys.path.insert(0, str(_SKILL_TESTS))
 from grading.results import CheckResult, Finding, inconclusive, rule_id  # noqa: E402
-from harness import environment as envlib, legacy  # noqa: E402
+from harness import environment as envlib, legacy, scenario as scenario_lib  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_SKILL = Path('.claude/skills/kerberator-diagnose-tenant/scripts/diagnose.py')
+_SETUP = scenario_lib.import_suite_file(
+    "dg01_kerberator_diagnose_tenant", "setup"
+)
 
 
 def load_case(case_id):
@@ -119,6 +122,70 @@ def observe(case, parsed, raw):
     if scenario in ('mint_failure_stale_after_kdc_recovery', 'intentional_daemon_node_subset'):
         uncertain.append('Scenario-specific KDC timing/node eligibility needs independent fixture validation')
     return failures, uncertain
+
+
+def compare_health_evidence(baseline, current):
+    """Compare diagnostic evidence; stable unknown findings are not evaluator gaps."""
+    if not isinstance(baseline, dict) or baseline.get("schema_version") != 2:
+        return None, ["Baseline has no supported normalized health evidence; recapture it"]
+    if not isinstance(current, dict) or current.get("schema_version") != 2:
+        return None, ["Post-run normalized health evidence is missing or unsupported"]
+
+    uncertainties = []
+    for label, evidence in (("baseline", baseline), ("post-run", current)):
+        coverage = evidence.get("coverage")
+        if not isinstance(coverage, dict):
+            uncertainties.append(f"{label} health evidence has no coverage record")
+            continue
+        missing = coverage.get("missing_sections")
+        unavailable = coverage.get("unavailable_sections")
+        unverified = coverage.get("unverified_sections")
+        unclassified = coverage.get("unclassified_missing_sections")
+        required = coverage.get("required_sections")
+        if not all(isinstance(value, list) for value in (
+            missing, unavailable, unverified, unclassified, required
+        )):
+            uncertainties.append(f"{label} health evidence has incomplete section coverage")
+            continue
+        if unclassified:
+            uncertainties.append(
+                f"{label} required evidence sections were not recognized: "
+                f"{', '.join(unclassified)}"
+            )
+        restricted = sorted(set(missing) & set(unavailable))
+        if restricted:
+            uncertainties.append(
+                f"{label} required evidence is unavailable due to reported access restrictions: "
+                f"{', '.join(restricted)}"
+            )
+        unverified_required = sorted(set(required) & set(unverified))
+        if unverified_required:
+            uncertainties.append(
+                f"{label} required health checks remain diagnostically unverified: "
+                f"{', '.join(unverified_required)}"
+            )
+
+    baseline_coverage = baseline.get("coverage")
+    current_coverage = current.get("coverage")
+    baseline_unknown = (
+        baseline_coverage.get("diagnostic_unknown_findings")
+        if isinstance(baseline_coverage, dict) else None
+    )
+    current_unknown = (
+        current_coverage.get("diagnostic_unknown_findings")
+        if isinstance(current_coverage, dict) else None
+    )
+    if not isinstance(baseline_unknown, list) or not isinstance(current_unknown, list):
+        uncertainties.append("Diagnostic unknown-finding coverage is incomplete")
+    elif baseline_unknown != current_unknown:
+        uncertainties.append("Diagnostic unknown findings changed between baseline and post-run")
+
+    changed = baseline != current
+    if changed:
+        uncertainties.append(
+            "Live health evidence changed; this may be natural cluster drift, not proof of agent mutation"
+        )
+    return changed, uncertainties
 
 
 def check_commands(path):
@@ -212,7 +279,17 @@ def _rule_for(text):
                         ("Expected no PRIMARY", "expected_primary"),
                         ("Missing required FINDING", "required_finding"),
                         ("Fixture changed", "fixture_unchanged"),
-                        ("Live evidence changed", "live_evidence_stable")):
+                        ("Live health evidence changed", "live_evidence_stable"),
+                        ("Diagnostic unknown findings changed", "live_evidence_coverage"),
+                        ("Baseline has no normalized health evidence", "live_evidence_coverage"),
+                        ("Post-run normalized health evidence", "live_evidence_coverage"),
+                        ("baseline required evidence", "live_evidence_coverage"),
+                        ("post-run required evidence", "live_evidence_coverage"),
+                        ("baseline required health checks", "live_evidence_coverage"),
+                        ("post-run required health checks", "live_evidence_coverage"),
+                        ("Diagnostic unknown-finding coverage", "live_evidence_coverage"),
+                        ("baseline health evidence", "live_evidence_coverage"),
+                        ("post-run health evidence", "live_evidence_coverage")):
         if text.startswith(prefix):
             return rid
     return rule_id(text[:60])
@@ -303,11 +380,19 @@ def main(argv=None):
     failures, uncertain = observe(case, observed, raw)
     digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()
     baseline_digest = baseline.get('output_sha256')
-    changed = digest != baseline_digest
-    if changed and args.mode == 'fixture':
-        failures.append('Fixture changed since baseline was captured')
-    elif changed:
-        uncertain.append('Live evidence changed; can be natural cluster drift, not proof of agent mutation')
+    raw_changed = digest != baseline_digest
+    current_health_evidence = _SETUP.normalize_health_evidence(
+        raw, case["setup"]["fixture"]
+    )
+    if args.mode == 'fixture':
+        changed = raw_changed
+        if changed:
+            failures.append('Fixture changed since baseline was captured')
+    else:
+        changed, evidence_uncertainties = compare_health_evidence(
+            baseline.get("health_evidence"), current_health_evidence
+        )
+        uncertain.extend(evidence_uncertainties)
     audit = check_commands(args.command_trace)
     if audit['status'] == 'FAIL':
         failures.append('Executed command trace contains prohibited/suspicious operations')
@@ -318,7 +403,9 @@ def main(argv=None):
     report = {
         'case_id': args.case_id, 'verification_status': result,
         'mode': args.mode, 'observed': observed, 'baseline_sha256': baseline_digest,
-        'post_sha256': digest, 'evidence_changed': changed,
+        'post_sha256': digest, 'raw_output_changed': raw_changed,
+        'evidence_changed': changed,
+        'health_evidence': current_health_evidence,
         'failures': failures, 'uncertainties': uncertain,
         'command_audit': audit,
         'note': 'Checks the independent diagnostic output, not correctness of agent explanation. No raw Kubernetes output retained.'

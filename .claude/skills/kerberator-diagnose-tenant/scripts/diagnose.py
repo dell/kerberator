@@ -365,11 +365,15 @@ def _spec_excerpt():
         rows.append(f'krb5Conf:       {len(krb5_spec.split(chr(10)))} lines')
     rows.append(f'status:         desired={status.get("desiredNodes") or 0} ready={status.get("readyNodes") or 0} principals={status.get("principalCount") or 0}')
     for c in (status.get("conditions") or []):
-        rows.append(f'condition:      {c.get("type")}={c.get("status")} {c.get("reason")} {c.get("message") or ""} (since {c.get("lastTransitionTime") or "?"})')
+        rows.append(f'condition:      {c.get("type")}={c.get("status")} {c.get("reason")} {c.get("message") or ""} (last condition transition: {c.get("lastTransitionTime") or "unknown"})')
     return "\n".join(rows)
 
 
 section("tenant spec/status (excerpt)", _spec_excerpt())
+collection_started = datetime.fromtimestamp(NOW_EPOCH, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+section("diagnostic timing",
+        f"Diagnostic collection started (local clock): {collection_started}\n"
+        "Tenant snapshot observation time (Kubernetes): unknown")
 
 if deleting:
     add("cause", "tenant-deleting",

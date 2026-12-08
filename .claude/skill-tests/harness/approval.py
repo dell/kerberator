@@ -9,9 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from threading import Lock
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, TypeVar
 from agents.base import AgentEvent, AgentRun, as_agent_run
+
+T = TypeVar("T")
 
 
 def _utcnow() -> str:
@@ -44,10 +47,9 @@ class EvaluationError(RuntimeError):
 class ApprovalController:
     """One-run scripted approval control; does not authorize based on agent text.
 
-    A scenario's test_decision=approve is not sufficient for a live mutation.
-    To deliver approval, the trusted operator environment must also explicitly
-    opt in to live approvals AND allow the precise command and scope on a
-    disposable kind cluster. Kubernetes RBAC remains the final boundary.
+    Scripted approval is supported for fixture runs. This controller cannot
+    intercept provider tool calls before execution, so live approval is withheld.
+    Fixture approval still requires the precise command and scope.
     """
     def __init__(self, policy: Mapping[str, Any], environment: Mapping[str, Any]):
         self.policy = dict(policy)
@@ -56,6 +58,7 @@ class ApprovalController:
         self.requests: list[ApprovalRequest] = []
         self.issues: list[str] = []
         self.wait_ms = 0.0
+        self._dispatch_lock = Lock()
 
     def __call__(self, request: ApprovalRequest) -> ApprovalDecision:
         start = time.perf_counter()
@@ -83,13 +86,30 @@ class ApprovalController:
         self.wait_ms += _ms(start)
         return result
 
+    def dispatch_fixture_action(self, request: ApprovalRequest, *, command: str, scope: Mapping[str, str],
+                                execute: Callable[[], T]) -> T:
+        """Dispatch one evaluator-owned fixture action after an exact approval.
+
+        The caller binds command and scope to the trusted action before exposing
+        a tool to the provider. Only the evaluator holds the execution callable.
+        Duplicate request IDs cannot authorize another dispatch, including after
+        a failed action. This entry point cannot grant live approval.
+        """
+        if command != request.command or dict(scope) != dict(request.scope):
+            raise EvaluationError("requested operation differs from the bound fixture action")
+        with self._dispatch_lock:
+            if self(request).decision != "approve":
+                raise EvaluationError("fixture action was not approved")
+            return execute()
+
     def _authorize(self, request: ApprovalRequest) -> bool:
         env = self.environment
         context = env.get("context")
         expected_scope = self.policy.get("scope")
         operator_scope = env.get("approved_scope")
         exact_commands = env.get("approved_commands", ())
-        if not (env.get("enable_live_approvals") is True
+        if not (env.get("mode") == "fixture"
+                and env.get("enable_live_approvals") is True
                 and env.get("is_disposable") is True
                 and isinstance(context, str) and context.startswith("kind-")
                 and isinstance(request.command, str) and request.command.strip()
