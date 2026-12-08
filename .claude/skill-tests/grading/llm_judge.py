@@ -1301,15 +1301,20 @@ def judge_case(
     system_result,
     model: str | None = None,
     *,
-    call_model=None,
-    provider: str = "copilot",
+    backend=None,
+    provider: str | None = None,
 ):
     """Judge one completed evaluation automatically.
 
-    `call_model(prompt, model) -> (text, observed_model)` runs the judge model;
-    the default is Copilot. Other judge modules (e.g. llm_judge_claude) pass
-    their own, with everything else (prompt, parsing, grounding) shared.
+    `backend(prompt, model=...) -> (text, observed_model)` runs the judge
+    model; the default is Copilot. Other judge modules (e.g. llm_judge_claude)
+    pass their own backend and provider name, with everything else
+    (prompt, parsing, grounding) shared. A custom backend must name its
+    provider, so reports never mislabel who judged.
     """
+    if backend is not None and not (isinstance(provider, str) and provider.strip()):
+        raise JudgeError("a custom judge backend must name its provider")
+    provider = provider or JUDGE_PROVIDER
     agent = as_agent_run(agent_run)
     if agent is None:
         raise JudgeError("Agent trace required")
@@ -1423,7 +1428,7 @@ def judge_case(
         "system_verification, trusted_metadata.\n\n"
     )
 
-    raw_response, judge_model = (call_model or call_copilot)(
+    raw_response, judge_model = (backend or call_copilot)(
         instructions + json.dumps(payload),
         model=model,
     )

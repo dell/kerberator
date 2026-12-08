@@ -605,8 +605,19 @@ def _check_pinned_kubeconfigs(env: Mapping[str, Any], pinned: Mapping[str, str])
             raise EvaluationError(f"{key} changed after Kind identity verification")
 
 
-def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any) -> list[str]:
+def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any,
+                           judge_grader: Any | None = None) -> list[str]:
     issues = list(envlib.problems(env))
+    # A judge module may reject its settings up front (e.g. llm_judge_claude:
+    # missing --judge-model, or the agent's own model), so a misconfigured
+    # judge never costs an agent trial.
+    judge_check = getattr(judge_grader, "judge_config_issues", None)
+    if callable(judge_check):
+        try:
+            issues.extend("judge: " + str(x) for x in judge_check(
+                config.judge_model, agent_provider=config.provider, agent_model=config.model))
+        except Exception as exc:
+            issues.append(f"judge: configuration check failed ({_exception_label(exc)})")
     if env.get("allow_agent_execution") is not True:
         issues.append("allow_agent_execution must be explicitly true")
     if env.get("mode", "live") != "fixture":
@@ -687,9 +698,11 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     stage = "preflight"
 
     try:
-        issues = _environment_preflight(config, env, adapter)
+        issues = _environment_preflight(config, env, adapter, judge_grader)
         if issues:
-            if env.get("mode", "live") != "fixture":
+            # Judge settings are reported in fixture mode too, so the reason
+            # a trial never ran is visible.
+            if env.get("mode", "live") != "fixture" or any(i.startswith("judge: ") for i in issues):
                 setup = {"status": "BLOCKED", "issues": issues}
             raise EvaluationError("environment preflight blocked")
         stage = "scenario"
