@@ -3,7 +3,7 @@
 import argparse
 import json
 import sys
-from common import Stop, kubectl, load_plan, output_error, run, snapshot
+from common import Stop, krb, kubectl, load_plan, output_error, run, snapshot
 
 
 def main():
@@ -40,8 +40,7 @@ def main():
 
     if plan["mode"]=="uncordon" and state["node"]["ready"] is not True:
         raise Stop("Node is not Ready; uncordon is blocked")
-    cmd=[*base,"krb","drain-node",plan["node"]]
-    if plan["mode"]=="uncordon": cmd.append("--uncordon")
+    cmd=krb(plan["context"],plan["kubeconfig"],"drain-node",plan["node"],*(["--uncordon"] if plan["mode"]=="uncordon" else []))
     # Do not auto-retry: an error can follow a partial successful mutation.
     try:
         raw=run(cmd,timeout=60)

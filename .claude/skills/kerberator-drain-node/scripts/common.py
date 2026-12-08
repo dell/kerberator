@@ -44,6 +44,22 @@ def kubectl(context, kubeconfig=None):
     return cmd
 
 
+def krb(context, kubeconfig, *args):
+    """kubectl krb <args>, with --kubeconfig/--context placed after the plugin name.
+
+    kubectl rejects flags placed before a plugin name
+    ("flags cannot be placed before plugin name: --context"), so
+    [*kubectl(...), "krb", ...] fails whenever a context or kubeconfig is
+    pinned. The plugin accepts --context and --kubeconfig itself.
+    """
+    cmd = ["kubectl", "krb", *args]
+    if kubeconfig:
+        cmd += ["--kubeconfig", kubeconfig]
+    if context:
+        cmd += ["--context", context]
+    return cmd
+
+
 def getjson(base, *args):
     raw = run([*base, *args, "-o", "json"])
     try:

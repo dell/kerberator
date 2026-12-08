@@ -78,9 +78,11 @@ python3 scripts/execute.py --plan /tmp/op07-uncordon-plan.json --approve NODE
 The executor rechecks node UID and scheduling state and, for draining, the daemon pod roster before mutation. It then executes exactly one of these installed plugin commands using the pinned context:
 
 ```bash
-kubectl --context CONTEXT krb drain-node NODE
-kubectl --context CONTEXT krb drain-node NODE --uncordon
+kubectl krb drain-node NODE --context CONTEXT
+kubectl krb drain-node NODE --uncordon --context CONTEXT
 ```
+
+Global flags such as `--context` and `--kubeconfig` must come **after** `krb`: kubectl rejects flags placed before a plugin name.
 
 For `PARTIAL_OR_FAILED`, **do not repeat the command blindly**. The plugin updates the node before attempting pod deletion, so it may have made partial changes. Verify and explain observed state, then request new authorization for any recovery action.
 
