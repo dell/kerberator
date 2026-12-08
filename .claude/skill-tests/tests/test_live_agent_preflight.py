@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from harness.environment import exclusive_kind_trial, live_agent_preflight, verify_local_kind  # noqa: E402
+from harness.environment import exclusive_kind_trial, live_agent_preflight, recover_quarantined_kind, verify_local_kind  # noqa: E402
 
 
 class LiveAgentPreflightTests(unittest.TestCase):
@@ -111,6 +111,62 @@ class LiveAgentPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not complete verified restoration"):
             with exclusive_kind_trial(directory, identity, verify_restored=lambda: True):
                 self.fail("unverified trial released the cluster")
+
+    def test_quarantine_recovery_uses_trial_lock_and_audits_release(self):
+        directory = Path(self.tmp.name) / "locks"
+        identity = "d" * 64
+        marker = directory / f"{identity}.lock"
+        audit = directory / "recovery.jsonl"
+        with self.assertRaises(RuntimeError):
+            with exclusive_kind_trial(directory, identity, verify_restored=lambda: True):
+                raise RuntimeError
+        kwargs = dict(verify_identity=lambda: identity, verify_restored=lambda: True, audit_path=audit)
+
+        def restore(action):
+            self.assertEqual(marker.read_bytes(), b"restore required\n")
+            with self.assertRaisesRegex(ValueError, "holds the Kind trial lock"):
+                recover_quarantined_kind(directory, identity, restore=self.fail, **kwargs)
+            with self.assertRaisesRegex(ValueError, "holds the Kind trial lock"):
+                with exclusive_kind_trial(directory, identity, verify_restored=lambda: True):
+                    self.fail("trial entered during recovery")
+            action("restore_fixture", lambda: None)
+
+        recover_quarantined_kind(directory, identity, restore=restore, **kwargs)
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertEqual(audit.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([json.loads(line)["event"] for line in audit.read_text().splitlines()],
+                         ["recovery_started", "action_started", "action_completed",
+                          "restoration_verified", "quarantine_cleared"])
+        with self.assertRaisesRegex(ValueError, "active quarantine"):
+            recover_quarantined_kind(directory, identity, restore=self.fail, **kwargs)
+
+    def test_quarantine_recovery_fails_closed(self):
+        directory = Path(self.tmp.name) / "locks"
+        identity = "e" * 64
+        with self.assertRaises(ValueError):
+            with exclusive_kind_trial(directory, identity, verify_restored=lambda: False):
+                pass
+        marker = directory / f"{identity}.lock"
+
+        def unavailable():
+            raise RuntimeError("verification unavailable")
+
+        for name, identity_check, verifier, restore, error in (
+            ("wrong", lambda: "f" * 64, lambda: True, self.fail, ValueError),
+            ("incomplete", lambda: identity, lambda: False, lambda action: None, ValueError),
+            ("error", lambda: identity, unavailable, lambda action: None, RuntimeError),
+            ("changed", iter([identity, identity, "f" * 64]).__next__, lambda: True,
+             lambda action: action("restore_fixture", self.fail), ValueError),
+        ):
+            with self.subTest(name=name):
+                audit = directory / (name + ".jsonl")
+                with self.assertRaises(error):
+                    recover_quarantined_kind(directory, identity, verify_identity=identity_check,
+                                             restore=restore, verify_restored=verifier, audit_path=audit)
+                self.assertEqual(marker.read_bytes(), b"restore required\n")
+                if audit.exists():
+                    self.assertEqual(json.loads(audit.read_text().splitlines()[-1])["event"],
+                                     "quarantine_retained")
 
     def test_builds_exact_context_and_named_or_collection_rbac_commands(self):
         self.assertEqual(live_agent_preflight(self.environment, run=self.fake_run), [])
