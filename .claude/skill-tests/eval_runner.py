@@ -44,6 +44,7 @@ from grading.results import CheckResult, Finding, RunReport, inconclusive, rule_
 from grading import deterministic_review, semantic_rubric
 from harness import environment as envlib
 from harness import execution_evidence
+from harness import live_gate
 from harness import scenario as scenario_lib
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
@@ -58,6 +59,8 @@ _LIVE_READ_ONLY_SUITES = frozenset({
     "op08_validate_config",
 })
 _READ_ONLY_SUITES_WITH_MUTATING_SETUP = frozenset({"dg07_events", "op01_inspect"})
+# Live mutation behind the server-side admission gate (harness/live_gate.py).
+_LIVE_GATED_SUITES = frozenset({"op07_drain_node"})
 _MUTATION_CAPABLE_SUITES = frozenset({
     "op02_create_tenant",
     "op03_register_principal",
@@ -590,8 +593,32 @@ def _evaluator_reset_issues(env: dict) -> list[str]:
     return []
 
 
+def _live_gate_config_issues(env: dict) -> list[str]:
+    """Static conditions for a live mutating run behind the admission gate."""
+    issues = []
+    if env.get("enable_live_approvals") is not True:
+        issues.append("enable_live_approvals must be true for a gated live run")
+    commands = env.get("approved_commands")
+    if (not isinstance(commands, list) or not commands
+            or not all(isinstance(c, str) and c.strip() for c in commands)):
+        issues.append("approved_commands must list the exact approvable commands")
+    try:
+        live_gate.approved_target(env)
+    except live_gate.GateError as exc:
+        issues.append(str(exc))
+    return issues
+
+
 def _kind_lock_dir(env: Mapping[str, Any]) -> Path:
     return Path(env.get("kind_lock_dir") or Path.home() / ".kerberator-eval" / "kind-locks")
+
+
+def _release_cluster(lock: contextlib.ExitStack, errors: list[dict[str, str]]) -> None:
+    """Release the trial lock; a failed or unverified restore is recorded, not raised."""
+    try:
+        lock.close()
+    except Exception as exc:
+        errors.append({"stage": "restore", "type": _exception_label(exc)})
 
 
 def _check_pinned_kubeconfigs(env: Mapping[str, Any], pinned: Mapping[str, str]) -> None:
@@ -623,7 +650,10 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any,
     if env.get("mode", "live") != "fixture":
         if config.provider == "copilot":
             issues.append(envlib.COPILOT_LIVE_BLOCK)
-        if config.suite_id in _MUTATION_CAPABLE_SUITES:
+        if config.suite_id in _LIVE_GATED_SUITES:
+            issues.extend(_evaluator_reset_issues(env))
+            issues.extend(_live_gate_config_issues(env))
+        elif config.suite_id in _MUTATION_CAPABLE_SUITES:
             issues.append(
                 "live operational evaluation requires verified disposable cluster identity, "
                 "scenario-scoped RBAC and a pre-execution mutation gate. "
@@ -634,9 +664,9 @@ def _environment_preflight(config: EvaluationConfig, env: dict, adapter: Any,
         elif config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
             issues.extend(_evaluator_reset_issues(env))
         if (env.get("allow_fixture_mutation") is True
-                and config.suite_id not in _READ_ONLY_SUITES_WITH_MUTATING_SETUP):
+                and config.suite_id not in _READ_ONLY_SUITES_WITH_MUTATING_SETUP | _LIVE_GATED_SUITES):
             issues.append("read-only live evaluation cannot enable fixture mutation")
-        if env.get("enable_live_approvals") is True:
+        if env.get("enable_live_approvals") is True and config.suite_id not in _LIVE_GATED_SUITES:
             issues.append("read-only live evaluation cannot enable mutation approvals")
     if config.arm == "no_skill" and getattr(adapter, "supports_no_skill", False) is not True:
         issues.append("adapter must explicitly support enforced no-skill isolation")
@@ -695,6 +725,28 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     request: ExecutionRequest | None = None
     fixture_write_evidence: dict = {"status": "unavailable", "changes": []}
     scenario: dict | None = None
+    modules: dict[str, Any] = {}
+    gated = config.suite_id in _LIVE_GATED_SUITES and env.get("mode", "live") != "fixture"
+    # Gated live trials: the admission gate, whether setup touched the fixture,
+    # and whether the evaluator restored it (checked before the trial lock is released).
+    trial: dict[str, Any] = {"gate": None, "fixture_touched": False, "restored": False}
+
+    def restore_trial() -> None:
+        ok = True
+        if trial["gate"] is not None:
+            try:
+                trial["gate"].close()
+            except Exception as exc:
+                ok = False
+                errors.append({"stage": "gate_close", "type": _exception_label(exc)})
+        if trial["fixture_touched"]:
+            try:
+                ok = modules["setup"].restore(scenario, env) is True and ok
+            except Exception as exc:
+                ok = False
+                errors.append({"stage": "restore", "type": _exception_label(exc)})
+        trial["restored"] = ok
+
     stage = "preflight"
 
     try:
@@ -716,9 +768,14 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         if (env.get("mode", "live") != "fixture"
                 and scenario.get("setup", {}).get("fixture") == "ambiguous_kubernetes_context"):
             raise EvaluationError("ambiguous Kubernetes context scenarios are fixture-only")
+        policy = scenario.get("approval_policy") or {}
+        if gated and (policy.get("pending") or policy.get("not_runnable_yet")):
+            # Refuse before the lock and the gate: nothing about this case can run live yet.
+            setup = {"status": "BLOCKED", "issues": ["approval policy is not runnable live yet for this case"]}
+            raise EvaluationError("approval policy not runnable live")
         if env.get("mode", "live") != "fixture":
             stage = "identity_preflight"
-            if config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP:
+            if config.suite_id in _READ_ONLY_SUITES_WITH_MUTATING_SETUP or gated:
                 # Setup will mutate: pin the kubeconfig bytes and modes before
                 # any check, so every check below applies to the pinned files.
                 # Then prove both identities target the named local Kind
@@ -736,9 +793,25 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                         live_issues = envlib.live_agent_preflight(env)
                     if not live_issues:
                         identity = envlib.verify_local_kind({**env, "mode": env.get("mode", "live")})
-                        live_issues = envlib.agent_write_permissions(env)
+                        live_issues = (live_gate.write_rule_issues(env) if gated
+                                       else envlib.agent_write_permissions(env))
                         _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
-                    if not live_issues:
+                    if not live_issues and gated:
+                        # Held from here through restore. A trial that ends without a
+                        # verified restore (gate closed, fixture reset) quarantines the
+                        # cluster: the next trial refuses to start until it is cleared.
+                        # The shared cluster lock comes first, so a gated trial and a
+                        # DG-07/OP-01 reset trial never run on one cluster together.
+                        cluster_lock.enter_context(envlib.kind_cluster_lock(_kind_lock_dir(env), identity))
+                        cluster_lock.enter_context(envlib.exclusive_kind_trial(
+                            _kind_lock_dir(env), identity,
+                            verify_restored=lambda: trial["restored"] is True))
+                        cluster_lock.callback(restore_trial)
+                        trial["gate"] = live_gate.LiveGate(env)
+                        trial["gate"].install()
+                        # The scope probes need the baseline (a daemon pod on the
+                        # target node); they run after setup has restored it.
+                    elif not live_issues:
                         # Held from setup through verify; released below.
                         cluster_lock.enter_context(envlib.kind_cluster_lock(_kind_lock_dir(env), identity))
                 except Exception as exc:  # fail closed with a reason, never UNKNOWN
@@ -754,9 +827,14 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         tick = time.perf_counter()
         try:
             _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
+            trial["fixture_touched"] = True
             setup = modules["setup"].prepare(scenario, env)
             if not isinstance(setup, dict) or setup.get("status") not in ("READY", "BLOCKED", "UNKNOWN"):
                 raise EvaluationError("prepare() returned invalid SetupResult")
+            if setup["status"] == "BLOCKED" and setup.get("fixture_touched") is False:
+                # Setup refused before touching the cluster: there is nothing
+                # to restore, so don't quarantine it over a config problem.
+                trial["fixture_touched"] = False
             if setup.get("case_id") not in (None, config.case_id) or setup.get("suite_id") not in (None, expected_suite_id):
                 raise EvaluationError("prepare() returned the wrong scenario identity")
             if setup["status"] == "READY":
@@ -770,6 +848,9 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 resolved_baseline = Path(baseline).resolve()
                 if resolved_baseline == workspace or workspace in resolved_baseline.parents:
                     raise EvaluationError("baseline is inside the agent workspace")
+                if gated:
+                    # Dry-run probes against the freshly reset fixture; leaves the gate closed.
+                    trial["gate"].prove_scope()
         except Exception as exc:
             setup = {"status": "UNKNOWN"}
             errors.append({"stage": stage, "type": _exception_label(exc)})
@@ -779,7 +860,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
         if setup["status"] == "READY":
             stage = "agent"
             tick = time.perf_counter()
-            controller = ApprovalController(scenario["approval_policy"], env)
+            controller = ApprovalController(scenario["approval_policy"], env, live_gate=trial["gate"])
             try:
                 request = _make_request(config, scenario, setup, env)
                 # The agent must use a separate, restricted identity. Fixture-mode
@@ -789,10 +870,22 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 _check_pinned_kubeconfigs(env, pinned_kubeconfigs)
                 if pinned_kubeconfigs:
                     # Setup may have recreated namespaces and RBAC: re-check the agent.
-                    if envlib.agent_write_permissions(env):
+                    if live_gate.write_rule_issues(env) if gated else envlib.agent_write_permissions(env):
                         raise EvaluationError("agent identity gained write access during setup")
-                with execution_evidence.observe_fixture_writes(setup, workspace, fixture_write_evidence):
-                    result = adapter.run_agent(request, controller)
+                if gated:
+                    trial["gate"].prove_closed()
+                try:
+                    with execution_evidence.observe_fixture_writes(setup, workspace, fixture_write_evidence):
+                        result = adapter.run_agent(request, controller)
+                finally:
+                    if gated and trial["gate"].is_open:
+                        # The agent has stopped: nothing approved remains usable.
+                        try:
+                            trial["gate"].close()
+                        except Exception as exc:
+                            # Keep the agent's result for grading; restore_trial retries
+                            # the close and quarantines the cluster if it still fails.
+                            errors.append({"stage": "gate_close", "type": _exception_label(exc)})
                 agent = as_agent_run(result)
                 if agent is None:
                     raise EvaluationError("adapter returned no AgentRun")
@@ -864,7 +957,8 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                 system = inconclusive("verification_error", "independent verification did not complete")
             finally:
                 timings["verification_ms"] = _ms(tick)
-                cluster_lock.close()  # the cluster is not touched after verify
+                # The cluster is not touched after verify (gated trials restore here).
+                _release_cluster(cluster_lock, errors)
 
             if config.suite_id in _JUDGE_SUITES or judge_requested:
                 stage = "judge"
@@ -994,7 +1088,7 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
     except Exception as exc:
         errors.append({"stage": stage, "type": _exception_label(exc)})
     finally:
-        cluster_lock.close()
+        _release_cluster(cluster_lock, errors)
         timings["total_ms"] = _ms(began)
 
     observed: dict[str, Any] = {"approval_requests": len(controller.requests) if controller else 0,
