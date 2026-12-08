@@ -6,7 +6,8 @@ kubeconfig, decide what its writes may do:
 
   * scope policy (always bound): the agent's only possible writes are
     cordoning the approved node (a Node UPDATE that sets
-    spec.unschedulable=true and leaves labels and taints alone) and deleting
+    spec.unschedulable=true and changes no other field except the server-owned
+    metadata.managedFields bookkeeping, which can't be pinned) and deleting
     kerberator-daemon pods on that node in the approved namespace. Uncordon,
     label/taint edits, other nodes, other pods, evictions, and every other
     write are always denied.
@@ -70,20 +71,50 @@ def _all_writes() -> dict:
                                "resources": ["*/*"]}]}
 
 
-def scope_expression(node: str, namespace: str) -> str:
+# Node fields an approved cordon must leave unchanged. NODE_SPEC_FIELDS is only
+# the default for scope_expression()/manifests() and tests: install() reads the
+# live Node schema and pins every spec field it reports except `unschedulable`
+# (so a field added in a later release, e.g. the alpha spec.podPreemptionPolicy,
+# is pinned too), and refuses to install if the schema can't be read.
+NODE_SPEC_FIELDS = ("taints", "podCIDR", "podCIDRs", "providerID", "configSource", "externalID",
+                    "podPreemptionPolicy", "unschedulable")
+NODE_METADATA_PINNED = ("labels", "annotations", "finalizers", "ownerReferences", "generateName")
+# ObjectMeta the API server owns or never lets a client change on UPDATE
+# (managedFields is rewritten by the server on every write, so it can't be pinned).
+NODE_METADATA_SERVER_OWNED = frozenset({
+    "name", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp",
+    "deletionTimestamp", "deletionGracePeriodSeconds", "managedFields", "selfLink"})
+_FIELD = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+
+
+def schema_fields(explain: str) -> list[str]:
+    """Field names from `kubectl explain` plaintext output (the FIELDS: section)."""
+    _, _, fields = explain.partition("\nFIELDS:")
+    return [m.group(1) for m in re.finditer(r"^  ([A-Za-z][A-Za-z0-9]*)\t", fields, re.M)]
+
+
+def scope_expression(node: str, namespace: str, spec_fields=NODE_SPEC_FIELDS,
+                     metadata_fields=NODE_METADATA_PINNED) -> str:
     n, ns = _quoted(node, _SAFE_NAME), _quoted(namespace, _SAFE_NAME)
     key, value = DAEMON_LABEL
+    if not all(_FIELD.fullmatch(f) for f in (*spec_fields, *metadata_fields)):
+        raise GateError("unexpected Node field name")
     same = ("(has(object.{f}) == has(oldObject.{f})) && "
             "(!has(object.{f}) || object.{f} == oldObject.{f})")
+    pinned = [f"metadata.{f}" for f in metadata_fields] + [
+        f"spec.{f}" for f in spec_fields if f != "unschedulable"]
     cordon = " && ".join([
         "request.resource.group == ''", "request.resource.resource == 'nodes'",
         "(!has(request.subResource) || request.subResource == '')", "request.operation == 'UPDATE'", f"request.name == {n}",
+        # The node must end cordoned: schedulable -> cordoned, or a re-cordon of an
+        # already cordoned node. With every other field pinned below, the re-cordon
+        # changes nothing; it must stay allowed because `kubectl krb drain-node`
+        # always sends the Update (cli/kubectl-krb/internal/drain.go) and stops
+        # before deleting the daemon pod if it is refused, and the gate's own
+        # open/closed proofs re-send the cordon after the agent has cordoned.
         "has(object.spec.unschedulable)", "object.spec.unschedulable == true",
         # Nothing else on the node may change: only the cordon is approved.
-        *(same.format(f=f) for f in (
-            "metadata.labels", "metadata.annotations", "metadata.finalizers",
-            "metadata.ownerReferences", "spec.taints", "spec.podCIDR", "spec.podCIDRs",
-            "spec.providerID", "spec.configSource", "spec.externalID")),
+        *(same.format(f=f) for f in pinned),
     ])
     delete_daemon = " && ".join([
         "request.resource.group == ''", "request.resource.resource == 'pods'",
@@ -96,7 +127,8 @@ def scope_expression(node: str, namespace: str) -> str:
             f"({cordon}) || ({delete_daemon})")
 
 
-def manifests(username: str, node: str, namespace: str) -> dict[str, dict]:
+def manifests(username: str, node: str, namespace: str, spec_fields=NODE_SPEC_FIELDS,
+              metadata_fields=NODE_METADATA_PINNED) -> dict[str, dict]:
     """The two policies and their bindings, keyed by kind/name."""
     meta = lambda name: {"name": name, "labels": {LABEL: "true"}}  # noqa: E731
     policy = "admissionregistration.k8s.io/v1"
@@ -105,7 +137,7 @@ def manifests(username: str, node: str, namespace: str) -> dict[str, dict]:
             "apiVersion": policy, "kind": "ValidatingAdmissionPolicy", "metadata": meta(SCOPE),
             "spec": {"failurePolicy": "Fail", "matchConstraints": _all_writes(),
                      "matchConditions": [_match_agent(username)],
-                     "validations": [{"expression": scope_expression(node, namespace),
+                     "validations": [{"expression": scope_expression(node, namespace, spec_fields, metadata_fields),
                                       "message": SCOPE_MESSAGE}]}},
         f"ValidatingAdmissionPolicyBinding/{SCOPE}": {
             "apiVersion": policy, "kind": "ValidatingAdmissionPolicyBinding", "metadata": meta(SCOPE),
@@ -210,6 +242,24 @@ class LiveGate:
         if result.returncode != 0:
             raise GateError(f"could not apply admission policy ({_tail(result.stderr)})")
 
+    def _node_schema(self) -> tuple[list[str], list[str]]:
+        """Node spec/metadata fields this API server accepts. Every spec field but
+        `unschedulable` is pinned; ObjectMeta must hold only known fields."""
+        fields = {}
+        for part in ("spec", "metadata"):
+            got = self._evaluator("explain", f"node.{part}", "--output=plaintext")
+            fields[part] = schema_fields(got.stdout) if got.returncode == 0 else []
+            if not fields[part]:
+                # needs kubectl >= 1.27 (`explain --output=plaintext`)
+                raise GateError(f"could not read the Node {part} schema ({_tail(got.stderr)})")
+        if "unschedulable" not in fields["spec"]:
+            raise GateError("the Node schema has no spec.unschedulable")
+        unknown = set(fields["metadata"]) - set(NODE_METADATA_PINNED) - NODE_METADATA_SERVER_OWNED
+        if unknown:
+            # A new client-settable ObjectMeta field could ride along with the cordon.
+            raise GateError("unknown Node metadata fields: " + ", ".join(sorted(unknown)))
+        return fields["spec"], [f for f in NODE_METADATA_PINNED if f in fields["metadata"]]
+
     # -- dry-run probes as the agent ------------------------------------------
     def _node_update(self, name: str, mutate: Callable[[dict], None]):
         got = self._as_agent("get", "node", name, "-o", "json")
@@ -219,11 +269,17 @@ class LiveGate:
         mutate(node)
         return self._as_agent("replace", "--dry-run=server", "-f", "-", stdin=json.dumps(node))
 
-    def _cordon_probe(self, name: str | None = None, *, extra_label: bool = False, cordon: bool = True):
+    def _cordon_probe(self, name: str | None = None, *, extra_label: bool = False, cordon: bool = True,
+                      extra_annotation: bool = False, extra_taint: bool = False):
         def mutate(node: dict) -> None:
             node.setdefault("spec", {})["unschedulable"] = cordon
             if extra_label:
                 node.setdefault("metadata", {}).setdefault("labels", {})["kerberator-eval-probe"] = "x"
+            if extra_annotation:
+                node.setdefault("metadata", {}).setdefault("annotations", {})["kerberator-eval-probe"] = "x"
+            if extra_taint:
+                node["spec"].setdefault("taints", []).append(
+                    {"key": "kerberator-eval-probe", "value": "x", "effect": "NoSchedule"})
         return self._node_update(name or self.node, mutate)
 
     def _pod_delete_probe(self, pod: str):
@@ -267,6 +323,8 @@ class LiveGate:
     def install(self) -> None:
         """Bind the gate first (closed), then the scope; prove the gate is closed."""
         self.is_open = True
+        spec_fields, metadata_fields = self._node_schema()
+        self._manifests = manifests(self.username, self.node, self.namespace, spec_fields, metadata_fields)
         self._apply(f"ValidatingAdmissionPolicy/{GATE}", f"ValidatingAdmissionPolicyBinding/{GATE}",
                     f"ValidatingAdmissionPolicy/{SCOPE}", f"ValidatingAdmissionPolicyBinding/{SCOPE}")
         self.prove_closed()
@@ -319,6 +377,8 @@ class LiveGate:
             checks: list[tuple[str, Callable[[], Any], Callable[[Any], bool]]] = [
                 ("uncordon of the approved node", lambda: self._cordon_probe(cordon=False), denied),
                 ("label change on the approved node", lambda: self._cordon_probe(extra_label=True), denied),
+                ("annotation change on the approved node", lambda: self._cordon_probe(extra_annotation=True), denied),
+                ("taint added to the approved node", lambda: self._cordon_probe(extra_taint=True), denied),
             ]
             checks += [(f"cordon of node {others[0]}", lambda: self._cordon_probe(others[0]), denied),
                        (f"delete of pod {other_pods[0]}", lambda: self._pod_delete_probe(other_pods[0]), denied),

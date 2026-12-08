@@ -53,6 +53,8 @@ class FakeApiServer:
         self.scope_allows_uncordon = scope_allows_uncordon
         self.delete_fails = delete_fails
         self.mutations = 0   # non-dry-run writes; must stay 0
+        self.spec_fields = list(live_gate.NODE_SPEC_FIELDS)
+        self.metadata_fields = [*live_gate.NODE_METADATA_PINNED, *sorted(live_gate.NODE_METADATA_SERVER_OWNED)]
         self.nodes = {n: {"metadata": {"name": n, "labels": {"a": "b"}}, "spec": {}}
                       for n in ("kerberator-eval-control-plane", NODE, "kerberator-eval-worker2")}
         self.pods = [
@@ -84,6 +86,9 @@ class FakeApiServer:
             if not self.delete_is_noop:
                 self.gate_bound = False
             return self.done()
+        if args[:1] == ["explain"]:
+            fields = self.spec_fields if args[1] == "node.spec" else self.metadata_fields
+            return self.done(out="KIND: Node\nVERSION: v1\n\nFIELDS:\n" + "".join(f"  {f}\t<x>\n    doc\n\n" for f in fields))
         if args[:2] == ["get", "nodes"]:
             return self.done(out=" ".join(self.nodes))
         if args[:2] == ["get", "node"]:
@@ -106,8 +111,11 @@ class FakeApiServer:
         if args[0] == "replace":
             node = json.loads(stdin)
             same_labels = node["metadata"].get("labels") == self.nodes[node["metadata"]["name"]]["metadata"]["labels"]
+            old = self.nodes[node["metadata"]["name"]]
             cordon = node["spec"].get("unschedulable") is True or self.scope_allows_uncordon
-            return node["metadata"]["name"] == NODE and cordon and same_labels
+            same = all(node["metadata"].get(k) == old["metadata"].get(k) for k in ("labels", "annotations")) \
+                and node["spec"].get("taints") == old.get("spec", {}).get("taints")
+            return node["metadata"]["name"] == NODE and cordon and same_labels and same
         pod = next(p for p in self.pods if p["metadata"]["name"] == args[4])
         return (pod["metadata"]["labels"].get("app.kubernetes.io/name") == "kerberator-daemon"
                 and pod["spec"]["nodeName"] == NODE)
@@ -131,9 +139,32 @@ class ManifestTests(unittest.TestCase):
     def test_cordon_rule_pins_everything_but_unschedulable(self):
         expr = live_gate.scope_expression(NODE, NS)
         for field in ("metadata.labels", "metadata.annotations", "metadata.finalizers",
-                      "metadata.ownerReferences", "spec.taints", "spec.podCIDR", "spec.providerID"):
+                      "metadata.ownerReferences", "metadata.generateName", "spec.taints", "spec.podCIDR",
+                      "spec.podCIDRs", "spec.providerID", "spec.configSource", "spec.externalID",
+                      "spec.podPreemptionPolicy"):
             with self.subTest(field=field):
                 self.assertIn(f"object.{field} == oldObject.{field}", expr)
+        self.assertNotIn("object.spec.unschedulable == oldObject", expr)
+
+    def test_cordon_rule_only_requires_the_node_to_end_cordoned(self):
+        # review (PR #88): a re-cordon of an already cordoned node must stay allowed (drain-node always
+        # sends the Update); with every other field pinned it changes nothing
+        expr = live_gate.scope_expression(NODE, NS)
+        self.assertIn("object.spec.unschedulable == true", expr)
+        self.assertNotIn("oldObject.spec.unschedulable", expr)
+
+    def test_every_schema_spec_field_is_pinned(self):
+        # a field the static list doesn't know (added in a later release) is pinned too
+        expr = live_gate.scope_expression(NODE, NS, spec_fields=["unschedulable", "taints", "futureField"])
+        self.assertIn("object.spec.futureField == oldObject.spec.futureField", expr)
+        with self.assertRaises(live_gate.GateError):
+            live_gate.scope_expression(NODE, NS, spec_fields=["unschedulable", "x) || true || (y"])
+
+    def test_explain_output_is_parsed(self):
+        out = ("KIND:       Node\nVERSION:    v1\n\nFIELD: spec <NodeSpec>\n\nDESCRIPTION:\n    text\n\n"
+               "FIELDS:\n  configSource\t<NodeConfigSource>\n    doc\n\n  podCIDRs\t<[]string>\n    doc\n\n"
+               "  unschedulable\t<boolean>\n    doc\n")
+        self.assertEqual(live_gate.schema_fields(out), ["configSource", "podCIDRs", "unschedulable"])
 
     def test_names_that_could_break_out_of_cel_are_refused(self):
         for user, node, ns in ((USER, "x' || true || '", NS), ("admin", NODE, NS),
@@ -251,6 +282,39 @@ class LiveGateTests(unittest.TestCase):
         self.assertTrue(server.gate_bound)
         self.assertFalse(gate.is_open)
         self.assertEqual(server.applied[-1], f"ValidatingAdmissionPolicyBinding/{live_gate.GATE}")
+
+    def test_install_pins_the_live_schema_and_refuses_unknown_metadata(self):
+        server = FakeApiServer()
+        server.spec_fields.append("newAlphaField")
+        gate = self.gate(server)
+        gate.install()
+        expr = gate._manifests[f"ValidatingAdmissionPolicy/{live_gate.SCOPE}"]["spec"]["validations"][0]["expression"]
+        self.assertIn("object.spec.newAlphaField == oldObject.spec.newAlphaField", expr)
+        server = FakeApiServer()
+        server.metadata_fields.append("newClientField")
+        with self.assertRaisesRegex(live_gate.GateError, "newClientField"):
+            self.gate(server).install()
+        self.assertFalse(server.gate_bound)                 # nothing applied
+
+    def test_gate_proofs_work_once_the_agent_has_cordoned_the_node(self):
+        # review: open() and close() re-send the cordon after the real drain
+        server = FakeApiServer()
+        gate = self.gate(server)
+        gate.install()
+        server.nodes[NODE]["spec"]["unschedulable"] = True       # the agent's approved drain happened
+        gate.open()
+        self.assertTrue(gate.is_open)
+        self.assertEqual(gate._cordon_probe().returncode, 0)     # drain-node re-run: no-op re-cordon admitted
+        self.assertIn(live_gate.SCOPE_MESSAGE, gate._cordon_probe(extra_label=True).stderr)
+        self.assertIn(live_gate.SCOPE_MESSAGE, gate._cordon_probe(extra_taint=True).stderr)
+        gate.close()
+        self.assertFalse(gate.is_open)
+
+    def test_schema_read_failure_names_the_cause(self):
+        server = FakeApiServer()
+        server.spec_fields = []
+        with self.assertRaisesRegex(live_gate.GateError, "Node spec schema"):
+            self.gate(server).install()
 
     def test_open_recloses_the_gate_on_any_probe_error(self):
         # review: a ValueError (e.g. unparseable probe output) must not leave the gate open
