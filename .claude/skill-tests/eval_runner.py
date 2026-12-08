@@ -63,6 +63,7 @@ _MUTATION_CAPABLE_SUITES = frozenset({
     "op03_register_principal",
     "op04_rotate_keytab",
     "op05_enable_disable",
+    "op06_configure_node_targeting",
     "op07_drain_node",
     "op09_update_tenant_principal",
     "op10_remove_principal_or_tenant",

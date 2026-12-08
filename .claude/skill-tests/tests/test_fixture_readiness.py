@@ -48,6 +48,7 @@ SETUP_KIND = {
     "op03_register_principal": "synthetic",
     "op04_rotate_keytab": "admin-preflight",
     "op05_enable_disable": "optional-mutation",
+    "op06_configure_node_targeting": "read-only",
     "op07_drain_node": "mandatory-mutation",
     "op08_validate_config": "local-files",
     "op09_update_tenant_principal": "optional-mutation",

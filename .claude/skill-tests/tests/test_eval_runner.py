@@ -1173,7 +1173,7 @@ class SemanticRubricInventoryTest(unittest.TestCase):
         rubric = runner.semantic_rubric
         directories = [path for path in runner.scenario_lib.SUITES_DIR.iterdir()
                        if (path / "evals.json").is_file()]
-        self.assertEqual(len(directories), 14)
+        self.assertEqual(len(directories), 15)
         for path in directories:
             with self.subTest(suite=path.name):
                 module = runner.scenario_lib.import_suite_file(path, "grade")

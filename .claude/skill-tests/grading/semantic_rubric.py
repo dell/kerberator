@@ -15,7 +15,7 @@ CHECKLIST_SUITES = frozenset({
 })
 KEYED_SUITES = frozenset({"op03_register_principal", "op04_rotate_keytab"})
 DETERMINISTIC_SUITES = frozenset({
-    "op01_inspect", "op05_enable_disable_principal", "op07_drain_node",
+    "op01_inspect", "op05_enable_disable_principal", "op06_configure_node_targeting", "op07_drain_node",
     "op09_update_tenant_principal", "op11_install_upgrade",
 })
 SUITES = (
