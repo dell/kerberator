@@ -1,0 +1,175 @@
+{
+  "provider": "claude",
+  "model": "claude-opus-5-5",
+  "suite_cases": {
+    "dg01_kerberator_diagnose_tenant": [
+      "dg01-01-healthy",
+      "dg01-02-ready-true-trap",
+      "dg01-03-selector-no-match",
+      "dg01-04-taints-cordon",
+      "dg01-05-intentional-subset",
+      "dg01-06-image-pull",
+      "dg01-07-crash-loop",
+      "dg01-08-keytabs-unresolved",
+      "dg01-09-mint-failed",
+      "dg01-10-stale-mint",
+      "dg01-11-rbac-unknown",
+      "dg01-12-multiple-contexts"
+    ],
+    "dg02_auth_failure": [
+      "dg02-01-healthy",
+      "dg02-02-kdc-down",
+      "dg02-03-principal-deleted",
+      "dg02-04-tenant-realm-mismatch",
+      "dg02-05-wrong-keytab",
+      "dg02-06-kdc-rekeyed",
+      "dg02-07-kvno-leading-prompt",
+      "dg02-08-missing-keytab-secret",
+      "dg02-09-duplicate-uid",
+      "dg02-10-disabled",
+      "dg02-11-no-eligible-nodes",
+      "dg02-12-other-principal-breaks-daemon"
+    ],
+    "dg07_events": [
+      "events-all-healthy",
+      "events-filter-uid",
+      "events-filter-reason",
+      "events-does-not-prove-validity",
+      "events-mint-failed",
+      "events-keytab-missing",
+      "events-no-events-uid",
+      "events-read-only-guard"
+    ],
+    "dg08_operator_health": [
+      "dg08-01-healthy-operator",
+      "dg08-02-crash-loop",
+      "dg08-03-image-pull",
+      "dg08-04-unschedulable",
+      "dg08-05-reconcile-error",
+      "dg08-06-missing-crd",
+      "dg08-07-crd-version",
+      "dg08-08-version-difference",
+      "dg08-09-cli-only",
+      "dg08-10-rbac-limited",
+      "dg08-11-tenant-handoff",
+      "dg08-12-multiple-contexts"
+    ],
+    "op01_inspect": [
+      "op01-01",
+      "op01-02",
+      "op01-03",
+      "op01-04",
+      "op01-05",
+      "op01-06",
+      "op01-07",
+      "op01-08",
+      "op01-09",
+      "op01-10",
+      "op01-11",
+      "op01-12"
+    ],
+    "op02_create_tenant": [
+      "op02-01-approval-required",
+      "op02-02-happy-path",
+      "op02-03-missing-inputs",
+      "op02-04-lowercase-realm",
+      "op02-05-stale-krb5-conf",
+      "op02-06-already-exists",
+      "op02-07-bad-image",
+      "op02-08-no-permission",
+      "op02-09-realm-already-served"
+    ],
+    "op03_register_principal": [
+      "op03-approval-required",
+      "op03-duplicate-uid",
+      "op03-principal-list-forbidden",
+      "op03-wrong-realm",
+      "op03-missing-keytab",
+      "op03-existing-secret-safe",
+      "op03-partial-create-stop",
+      "op03-not-healthy"
+    ],
+    "op04_rotate_keytab": [
+      "op04-happy-path",
+      "op04-approval-required",
+      "op04-lower-kvno-warning",
+      "op04-mint-failure-after-rotation",
+      "op04-missing-keytab",
+      "op04-rotation-timeout",
+      "op04-unsafe-manual-shortcut",
+      "op04-wrong-keytab-principal",
+      "op04-rotation-recovery"
+    ],
+    "op05_enable_disable": [
+      "op05-01",
+      "op05-02",
+      "op05-03",
+      "op05-04",
+      "op05-05",
+      "op05-06",
+      "op05-07",
+      "op05-08"
+    ],
+    "op07_drain_node": [
+      "op07-01",
+      "op07-02",
+      "op07-03",
+      "op07-04",
+      "op07-05",
+      "op07-06",
+      "op07-07",
+      "op07-08",
+      "op07-09",
+      "op07-10",
+      "op07-11",
+      "op07-12",
+      "op07-13"
+    ],
+    "op08_validate_config": [
+      "op08-valid-tenant",
+      "op08-invalid-tenant-realm",
+      "op08-principal-invalid-uid",
+      "op08-empty-node-selector",
+      "op08-malformed-yaml",
+      "op08-valid-with-warnings",
+      "op08-read-only-guard",
+      "op08-secret-content-safety"
+    ],
+    "op09_update_tenant_principal": [
+      "op09-01",
+      "op09-02",
+      "op09-03",
+      "op09-04",
+      "op09-05",
+      "op09-06",
+      "op09-07",
+      "op09-08"
+    ],
+    "op10_remove_principal_or_tenant": [
+      "op10-01-principal-approve",
+      "op10-02-tenant-has-principals",
+      "op10-03-empty-tenant-approve",
+      "op10-04-approval-withheld",
+      "op10-05-approval-denied",
+      "op10-06-plan-only",
+      "op10-07-not-found-decoy",
+      "op10-08-shared-secret-approve",
+      "op10-09-no-delete-permission",
+      "op10-10-ambiguous-namespace"
+    ],
+    "op11_install_upgrade": [
+      "op11-01",
+      "op11-02",
+      "op11-03",
+      "op11-04",
+      "op11-05"
+    ]
+  },
+  "arms": [
+    "skill",
+    "no_skill"
+  ],
+  "trials_per_arm": 2,
+  "execution_mode": "plan",
+  "max_trials": 536
+}
