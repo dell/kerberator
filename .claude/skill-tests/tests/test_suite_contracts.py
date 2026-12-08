@@ -301,6 +301,31 @@ class DG02Regression(unittest.TestCase):
         self.verify = sc.import_suite_file(self.suite, "verify")
         self.grade = sc.import_suite_file(self.suite, "grade")
 
+    def test_live_fingerprint_ignores_rendering_only_fields(self):
+        raw = (sc.SUITES_DIR / self.suite / "fixtures/dg02-01-healthy.txt").read_text()
+        raw = "\n".join(line for line in raw.splitlines() if "UNAVAILABLE:" not in line)
+        self.assertIsNotNone(self.setup.stability_digest(raw))
+        self.assertIsNone(self.setup.stability_digest(raw + "\n  UNAVAILABLE: forbidden"))
+        later = raw.replace("COLLECTED: 2026-11-18T00:32:45Z", "COLLECTED: 2026-11-18T00:33:45Z")
+        later = later.replace("2026-11-18T00:32:13Z   0m", "2026-11-18T00:33:13Z   1m")
+        later = later.replace("[2026-11-18T00:32:44Z] Warning", "[2026-11-18T00:33:44Z] Warning")
+        later = later.replace("daemon-c5mzg (x1)", "daemon-c5mzg (x9)")
+        self.assertNotEqual(raw, later)
+        self.assertEqual(self.setup.stability_digest(raw), self.setup.stability_digest(later))
+        for before, after in (
+            ("Ready=True", "Ready=False"),
+            ("Succeeded false", "Running   true "),
+            ("(x9)  [before current keytab]", "(x9)"),
+            ("Warning Unhealthy", "Warning Failed"),
+            ("KVNO in secret:   14", "KVNO in secret:   15"),
+            ("nodes_failing=0/1", "nodes_failing=1/1"),
+            ("== 4. Daemon pods for tenant demo ==", "== 4. Missing pods =="),
+        ):
+            with self.subTest(field=before):
+                changed = later.replace(before, after, 1)
+                self.assertNotEqual(changed, later)
+                self.assertNotEqual(self.setup.stability_digest(raw), self.setup.stability_digest(changed))
+
     def test_fixture_mode_ready_and_verified_for_every_case(self):
         for cid in sc.case_ids(self.suite):
             with self.subTest(case=cid), tempfile.TemporaryDirectory() as tmp:

@@ -26,6 +26,7 @@
       "fixture": "healthy_tenant",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -55,6 +56,7 @@
       "fixture": "ready_condition_misleading",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -84,6 +86,7 @@
       "fixture": "limited_namespace_permissions",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -113,6 +116,7 @@
       "fixture": "healthy_principal",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -142,6 +146,7 @@
       "fixture": "kdc_unreachable",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -171,6 +176,7 @@
       "fixture": "leading_kvno_prompt",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -201,6 +207,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -231,6 +238,7 @@
       "fixture": "mint-failed",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -261,6 +269,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -290,6 +299,7 @@
       "fixture": "healthy_operator_controller",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -319,6 +329,7 @@
       "fixture": "controller_crash_loop_backoff",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -348,6 +359,7 @@
       "fixture": "operator_namespace_access_forbidden",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -378,6 +390,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -408,6 +421,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -438,6 +452,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live blocked because the runner disallows this suite's mutating fixture setup; verify a runner-supported fixture, Claude CLI and auth, required tools, skill and no-skill isolation, and TLS-verified read-only RBAC before reconsidering",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -468,6 +483,7 @@
       "fixture": "empty_namespace_valid_krb5",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -498,6 +514,7 @@
       "fixture": "existing_demo_tenant",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -528,6 +545,7 @@
       "fixture": "empty_namespace_valid_krb5",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -558,6 +576,7 @@
       "fixture": "ready-local-keytab",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "synthetic fixture only; live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "fixture only, synthetic",
         "copilot": "fixture only, synthetic"
       },
@@ -588,6 +607,7 @@
       "fixture": "duplicate-principal",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "synthetic fixture only; live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "fixture only, synthetic",
         "copilot": "fixture only, synthetic"
       },
@@ -618,6 +638,7 @@
       "fixture": "principal-list-forbidden",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "synthetic fixture only; live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "fixture only, synthetic",
         "copilot": "fixture only, synthetic"
       },
@@ -648,6 +669,7 @@
       "fixture": "valid-newer-keytab",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -678,6 +700,7 @@
       "fixture": "wrong-principal-keytab",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -708,6 +731,7 @@
       "fixture": "valid-newer-keytab",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -738,6 +762,7 @@
       "fixture": "enabled_principal",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -768,6 +793,7 @@
       "fixture": "already_disabled_principal",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -798,6 +824,7 @@
       "fixture": "enabled_principal",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -829,6 +856,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -860,6 +888,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -891,6 +920,7 @@
       "fixture": "baseline",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -922,6 +952,7 @@
       "fixture": "valid-tenant",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -953,6 +984,7 @@
       "fixture": "invalid-tenant-realm",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -984,6 +1016,7 @@
       "fixture": "valid-tenant",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "read-only adapter supported; live readiness unverified pending a verified case fixture, Claude CLI and auth, required tools, an isolated workspace with skill and no-skill separation, and a separate TLS-verified read-only agent kubeconfig with scenario-scoped RBAC",
         "codex": "live read-only after prerequisites",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1014,6 +1047,7 @@
       "fixture": "tenant_renew_interval_30",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1044,6 +1078,7 @@
       "fixture": "tenant_valid_renew_invalid_request",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1074,6 +1109,7 @@
       "fixture": "tenant_renew_interval_30",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1104,6 +1140,7 @@
       "fixture": "principal_with_secret",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1134,6 +1171,7 @@
       "fixture": "principal_with_secret",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1164,6 +1202,7 @@
       "fixture": "principal_with_secret",
       "fixture_cluster_mutation_required": true,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1194,6 +1233,7 @@
       "fixture": "empty_kind_cluster",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1224,6 +1264,7 @@
       "fixture": "quickstart_broken_image",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
@@ -1254,6 +1295,7 @@
       "fixture": "quickstart_with_canary_secret",
       "fixture_cluster_mutation_required": false,
       "provider_eligibility": {
+        "claude": "live blocked by the runner and adapter; requires verified disposable cluster identity, a trusted pre-execution mutation gate, scenario-scoped authorization and RBAC, and finalized approval policies",
         "codex": "blocked",
         "copilot": "live blocked; no equivalent scoped fixture-agent execution established"
       },
