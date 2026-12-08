@@ -760,9 +760,10 @@ class RunnerTest(unittest.TestCase):
 
     def test_mutating_setup_suite_blocks_before_setup_when_kind_identity_unproven(self):
         self._evaluator_reset_env()
-        with patch.object(runner.envlib, 'live_agent_preflight', return_value=[]), \
-                patch.object(runner.envlib, 'verify_local_kind',
-                             side_effect=ValueError('selected kubeconfig endpoint or CA differs from local Kind')):
+        stack, _ = self._live_reset_patches(verify_local_kind=patch.object(
+            runner.envlib, 'verify_local_kind',
+            side_effect=ValueError('selected kubeconfig endpoint or CA differs from local Kind')))
+        with stack:
             report, path = self.evaluate()
         self.assertEqual(self.suite.prepares, 0)
         self.assertEqual(self.adapter.called, 0)
@@ -773,6 +774,8 @@ class RunnerTest(unittest.TestCase):
     def _live_reset_patches(self, **overrides):
         patches = {
             'live_agent_preflight': patch.object(runner.envlib, 'live_agent_preflight', return_value=[]),
+            'external_credential_issues': patch.object(
+                runner.envlib, 'external_credential_issues', return_value=[]),
             'verify_local_kind': patch.object(runner.envlib, 'verify_local_kind', return_value='a' * 64),
             'agent_write_permissions': patch.object(runner.envlib, 'agent_write_permissions', return_value=[]),
         }
@@ -840,6 +843,21 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.suite.prepares, 1)
         self.assertEqual(self.adapter.called, 0)
         self.assertNotEqual(report.overall_status, 'PASS')
+
+    def test_kubeconfig_with_external_credentials_is_refused(self):
+        self._evaluator_reset_env()
+        stack, mocks = self._live_reset_patches(external_credential_issues=patch.object(
+            runner.envlib, 'external_credential_issues',
+            return_value=['agent_kubeconfig_path must embed its credentials; it references tokenFile']))
+        with stack:
+            report, path = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        # Checked before anything that could run a credential plugin.
+        mocks['live_agent_preflight'].assert_not_called()
+        mocks['verify_local_kind'].assert_not_called()
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('tokenFile', ' '.join(metadata['setup_issues']))
 
     def test_crash_in_write_check_blocks_with_a_reason(self):
         self._evaluator_reset_env()

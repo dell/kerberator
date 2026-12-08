@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness.environment import (  # noqa: E402
-    agent_write_permissions, exclusive_kind_trial, live_agent_preflight, verify_local_kind,
+    agent_write_permissions, external_credential_issues, exclusive_kind_trial, live_agent_preflight, verify_local_kind,
 )
 
 
@@ -363,6 +363,86 @@ class AgentWritePermissionsTests(unittest.TestCase):
         issues = agent_write_permissions({}, run=lambda *a, **k: calls.append(a))
         self.assertTrue(issues)
         self.assertEqual(calls, [])
+
+
+
+class ExternalCredentialTests(unittest.TestCase):
+    """The kubeconfig pin only holds if credentials are embedded in the file."""
+
+    ENV = {"kubeconfig_path": "/private/evaluator.kubeconfig", "context": "kind-x",
+           "agent_kubeconfig_path": "/private/agent.kubeconfig", "agent_context": "kind-x"}
+    EMBEDDED_USER = {"token": "redacted"}
+    EMBEDDED_CLUSTER = {"server": "https://127.0.0.1:6443", "certificate-authority-data": "Q0E="}
+
+    def check(self, user=None, cluster=None, *, returncode=0, stdout=None, extra=None):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, argv)
+            config = {"contexts": [{"name": "kind-x", "context": {"user": "u", "cluster": "c"}}],
+                      "users": [{"name": "u", "user": user or self.EMBEDDED_USER}],
+                      "clusters": [{"name": "c", "cluster": cluster or self.EMBEDDED_CLUSTER}]}
+            for key, entry in (extra or {}).items():
+                config[key].append(entry)
+            body = stdout if stdout is not None else json.dumps(config)
+            return subprocess.CompletedProcess(argv, 0, stdout=body, stderr="")
+
+        return external_credential_issues(self.ENV, run=run), calls
+
+    def test_embedded_credentials_pass_without_api_requests(self):
+        issues, calls = self.check()
+        self.assertEqual(issues, [])
+        self.assertEqual(len(calls), 2)
+        # Whole file, not --minify: every context, user and cluster is inspected.
+        self.assertTrue(all(argv[3:] == ["config", "view", "--raw", "-o", "json"] for argv in calls))
+
+    def test_external_credential_references_fail(self):
+        for user, cluster in (({"exec": {"command": "aws"}}, None),
+                              ({"auth-provider": {"name": "oidc"}}, None),
+                              ({"tokenFile": "/tmp/token"}, None),
+                              ({"client-certificate": "/c.crt", "client-key-data": "x"}, None),
+                              ({"client-certificate-data": "x", "client-key": "/c.key"}, None),
+                              (None, {"server": "https://127.0.0.1:6443", "certificate-authority": "/ca"})):
+            with self.subTest(user=user, cluster=cluster):
+                issues, _ = self.check(user, cluster)
+                self.assertIn("must embed its credentials", " ".join(issues))
+
+    def test_second_context_user_or_cluster_fails(self):
+        # An unchecked admin entry could be used with --context or --user.
+        for extra in ({"contexts": {"name": "admin", "context": {"user": "a", "cluster": "c"}}},
+                      {"users": {"name": "a", "user": {"tokenFile": "/tmp/admin"}}},
+                      {"clusters": {"name": "c2", "cluster": self.EMBEDDED_CLUSTER}}):
+            with self.subTest(extra=extra):
+                issues, _ = self.check(extra=extra)
+                self.assertIn("exactly one context", " ".join(issues))
+
+    def test_wrong_context_name_fails(self):
+        env = {**self.ENV, "agent_context": "kind-other"}
+        run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=json.dumps({
+            "contexts": [{"name": "kind-x"}], "users": [{"user": self.EMBEDDED_USER}],
+            "clusters": [{"cluster": self.EMBEDDED_CLUSTER}]}), stderr="")
+        issues = external_credential_issues(env, run=run)
+        self.assertEqual(issues, ["agent_kubeconfig_path must contain exactly one context "
+                                  "(kind-other), one user and one cluster"])
+
+    def test_unreadable_or_malformed_config_fails_closed(self):
+        for kwargs, message in (({"returncode": 1}, "kubectl could not read"),
+                                ({"stdout": "not json"}, "is not a readable kubeconfig"),
+                                ({"stdout": json.dumps({"users": []})}, "exactly one context"),
+                                ({"stdout": json.dumps({"contexts": [{"name": "kind-x"}],
+                                                        "users": [{"user": "x"}],
+                                                        "clusters": [{"cluster": {}}]})},
+                                 "is not a readable kubeconfig")):
+            with self.subTest(**kwargs):
+                issues, _ = self.check(**kwargs)
+                self.assertEqual(len(issues), 2)
+                self.assertIn(message, issues[0])
+
+    def test_missing_paths_fail_without_calling_kubectl(self):
+        issues = external_credential_issues({}, run=lambda *a, **k: self.fail("kubectl called"))
+        self.assertEqual(len(issues), 2)
 
 
 if __name__ == "__main__":

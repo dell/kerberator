@@ -712,7 +712,12 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                         key: envlib.file_digest(env[key])
                         for key in ("kubeconfig_path", "agent_kubeconfig_path")
                     }
-                    live_issues = envlib.live_agent_preflight(env)
+                    # The pin covers only the kubeconfig bytes, so the credentials
+                    # must live inside it. Checked first: it makes no API request,
+                    # so no exec/auth-provider plugin runs before it is refused.
+                    live_issues = envlib.external_credential_issues(env)
+                    if not live_issues:
+                        live_issues = envlib.live_agent_preflight(env)
                     if not live_issues:
                         identity = envlib.verify_local_kind({**env, "mode": env.get("mode", "live")})
                         live_issues = envlib.agent_write_permissions(env)

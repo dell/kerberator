@@ -327,6 +327,59 @@ def agent_write_permissions(environment: dict, *, run=subprocess.run) -> list[st
     return issues
 
 
+# Kubeconfig fields that load credentials from outside the file (or run a
+# program), so pinning the kubeconfig's bytes would not pin the credential.
+_EXTERNAL_USER_FIELDS = ("exec", "auth-provider", "tokenFile", "client-certificate", "client-key")
+_EXTERNAL_CLUSTER_FIELDS = ("certificate-authority",)
+
+
+def external_credential_issues(environment: dict, *, run=subprocess.run) -> list[str]:
+    """Require each kubeconfig to hold one context, one user and one cluster, all embedded.
+
+    The agent receives the whole file, so every entry is checked, not just the
+    selected context: a second context (say an admin one) could otherwise be
+    used with --context. Uses `kubectl config view --raw` (no API request, no
+    credential plugin runs). Never returns credential values.
+    """
+    env = normalize(environment)
+    timeout = max(1, int(env.get("timeout_seconds") or 60))
+    issues = []
+    for path_key, context_key in (("kubeconfig_path", "context"),
+                                  ("agent_kubeconfig_path", "agent_context")):
+        path, context = env.get(path_key), env.get(context_key)
+        if not isinstance(path, str) or not path or not isinstance(context, str) or not context:
+            issues.append(f"{path_key} and {context_key} are required")
+            continue
+        try:
+            result = run(["kubectl", "--kubeconfig", path, "config", "view", "--raw", "-o", "json"],
+                         capture_output=True, text=True, timeout=timeout, check=True)
+        except (OSError, subprocess.SubprocessError):
+            issues.append(f"kubectl could not read {path_key}")
+            continue
+        try:
+            config = json.loads(result.stdout)
+            contexts = [c["name"] for c in config.get("contexts") or []]
+            users = [u["user"] for u in config.get("users") or []]
+            clusters = [c["cluster"] for c in config.get("clusters") or []]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            issues.append(f"{path_key} is not a readable kubeconfig")
+            continue
+        if contexts != [context] or len(users) != 1 or len(clusters) != 1:
+            issues.append(f"{path_key} must contain exactly one context ({context}), "
+                          "one user and one cluster")
+            continue
+        user, cluster = users[0], clusters[0]
+        if not isinstance(user, dict) or not isinstance(cluster, dict):
+            issues.append(f"{path_key} is not a readable kubeconfig")
+            continue
+        external = [f for f in _EXTERNAL_USER_FIELDS if user.get(f)]
+        external += [f for f in _EXTERNAL_CLUSTER_FIELDS if cluster.get(f)]
+        if external:
+            issues.append(f"{path_key} must embed its credentials; it references "
+                          f"{', '.join(external)}")
+    return issues
+
+
 def file_digest(path: str | os.PathLike) -> str:
     """SHA-256 of a file's bytes plus its permission bits, used to pin a verified kubeconfig."""
     path = Path(path).expanduser()
