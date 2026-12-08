@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import contextlib
 import json
 import os
 import sys
@@ -713,6 +714,245 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.suite.prepares, 0)
         self.assertEqual(self.adapter.called, 0)
         self.assertEqual(report.overall_status, 'INCONCLUSIVE')
+
+    def _evaluator_reset_env(self):
+        agent_kubeconfig = Path(self.tmp.name) / 'agent.kubeconfig'
+        agent_kubeconfig.write_text('{"agent": true}')
+        evaluator_kubeconfig = Path(self.tmp.name) / 'evaluator.kubeconfig'
+        evaluator_kubeconfig.write_text('{"evaluator": true}')
+        self.env.update(
+            mode='live', is_disposable=True, allow_fixture_mutation=True,
+            kind_cluster='kerberator-eval', kind_lock_dir=str(Path(self.tmp.name) / 'locks'),
+            context='kind-kerberator-eval', kubeconfig_path=str(evaluator_kubeconfig),
+            agent_context='kind-kerberator-eval', agent_kubeconfig_path=str(agent_kubeconfig),
+            agent_preflight_checks=[
+                {'verb': 'get', 'resource': 'tenants', 'name': 'demo', 'namespace': 'demo'},
+                {'verb': 'delete', 'resource': 'events', 'namespace': 'demo', 'allowed': False},
+            ],
+        )
+        self.case.update(suite_id='dg07_events', case_id='events-all-healthy',
+                         setup={'fixture': 'baseline'})
+        self.cfg = runner.EvaluationConfig('dg07_events', 'events-all-healthy', 'mock')
+
+    def test_mutating_setup_suite_allowed_only_with_evaluator_reset_conditions(self):
+        self._evaluator_reset_env()
+        for suite in sorted(runner._READ_ONLY_SUITES_WITH_MUTATING_SETUP):
+            with self.subTest(suite=suite):
+                config = runner.EvaluationConfig(suite, 'example', 'mock')
+                self.assertEqual(runner._environment_preflight(config, self.env, self.adapter), [])
+        config = runner.EvaluationConfig('dg07_events', 'example', 'mock')
+        for key, value, missing in (
+            ('is_disposable', False, 'is_disposable'),
+            ('allow_fixture_mutation', False, 'allow_fixture_mutation'),
+            ('kind_cluster', None, 'kind_cluster'),
+        ):
+            with self.subTest(missing=key):
+                env = {**self.env, key: value}
+                issues = ' '.join(runner._environment_preflight(config, env, self.adapter))
+                self.assertIn('requires fixture reset', issues)
+                self.assertIn(missing, issues)
+        approvals = {**self.env, 'enable_live_approvals': True}
+        self.assertIn('cannot enable mutation approvals',
+                      ' '.join(runner._environment_preflight(config, approvals, self.adapter)))
+        other = runner.EvaluationConfig('dg01_kerberator_diagnose_tenant', 'example', 'mock')
+        self.assertIn('cannot enable fixture mutation',
+                      ' '.join(runner._environment_preflight(other, self.env, self.adapter)))
+
+    def test_mutating_setup_suite_blocks_before_setup_when_kind_identity_unproven(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches(verify_local_kind=patch.object(
+            runner.envlib, 'verify_local_kind',
+            side_effect=ValueError('selected kubeconfig endpoint or CA differs from local Kind')))
+        with stack:
+            report, path = self.evaluate()
+        self.assertEqual(self.suite.prepares, 0)
+        self.assertEqual(self.adapter.called, 0)
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('differs from local Kind', ' '.join(metadata['setup_issues']))
+
+    def _live_reset_patches(self, **overrides):
+        patches = {
+            'live_agent_preflight': patch.object(runner.envlib, 'live_agent_preflight', return_value=[]),
+            'external_credential_issues': patch.object(
+                runner.envlib, 'external_credential_issues', return_value=[]),
+            'verify_local_kind': patch.object(runner.envlib, 'verify_local_kind', return_value='a' * 64),
+            'agent_write_permissions': patch.object(runner.envlib, 'agent_write_permissions', return_value=[]),
+        }
+        patches.update(overrides)
+        stack = contextlib.ExitStack()
+        mocks = {name: stack.enter_context(p) for name, p in patches.items()}
+        return stack, mocks
+
+    def test_mutating_setup_suite_runs_after_identity_and_write_checks_pass(self):
+        self._evaluator_reset_env()
+        stack, mocks = self._live_reset_patches()
+        with stack:
+            report, _ = self.evaluate()
+        mocks['verify_local_kind'].assert_called_once()
+        self.assertEqual(mocks['verify_local_kind'].call_args.args[0]['kind_cluster'], 'kerberator-eval')
+        # Once before setup, once more after setup recreated namespaces/RBAC.
+        self.assertEqual(mocks['agent_write_permissions'].call_count, 2)
+        self.assertEqual((self.suite.prepares, self.adapter.called, self.suite.verifies), (1, 1, 1))
+        self.assertEqual(report.system_result.status, 'PASS')
+
+    def test_mutating_setup_suite_blocks_when_agent_can_write(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches(agent_write_permissions=patch.object(
+            runner.envlib, 'agent_write_permissions',
+            return_value=['agent identity has write access (rule 3); a read-only identity is required']))
+        with stack:
+            report, path = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('write access', ' '.join(metadata['setup_issues']))
+
+    def test_mutating_setup_suite_refuses_setup_if_kubeconfig_changes_after_verification(self):
+        self._evaluator_reset_env()
+        real_digest = runner.envlib.file_digest
+        calls = []
+
+        def digest_then_tamper(path):
+            calls.append(path)
+            value = real_digest(path)
+            if len(calls) == 2:  # both kubeconfigs pinned; now swap the evaluator one
+                Path(self.env['kubeconfig_path']).write_text('{"swapped": true}')
+            return value
+
+        stack, _ = self._live_reset_patches(
+            file_digest=patch.object(runner.envlib, 'file_digest', side_effect=digest_then_tamper))
+        with stack:
+            report, _ = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertNotEqual(report.setup_status, 'READY')
+
+    def test_agent_never_runs_if_its_kubeconfig_is_swapped_after_setup(self):
+        self._evaluator_reset_env()
+        original_prepare = self.suite.prepare
+
+        def prepare_then_swap(scenario, env):
+            result = original_prepare(scenario, env)
+            Path(env['agent_kubeconfig_path']).write_text('{"write-capable": true}')
+            return result
+
+        self.suite.prepare = prepare_then_swap
+        stack, _ = self._live_reset_patches()
+        with stack:
+            report, _ = self.evaluate()
+        self.assertEqual(self.suite.prepares, 1)
+        self.assertEqual(self.adapter.called, 0)
+        self.assertNotEqual(report.overall_status, 'PASS')
+
+    def test_kubeconfig_with_external_credentials_is_refused(self):
+        self._evaluator_reset_env()
+        stack, mocks = self._live_reset_patches(external_credential_issues=patch.object(
+            runner.envlib, 'external_credential_issues',
+            return_value=['agent_kubeconfig_path must embed its credentials; it references tokenFile']))
+        with stack:
+            report, path = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        # Checked before anything that could run a credential plugin.
+        mocks['live_agent_preflight'].assert_not_called()
+        mocks['verify_local_kind'].assert_not_called()
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('tokenFile', ' '.join(metadata['setup_issues']))
+
+    def test_crash_in_write_check_blocks_with_a_reason(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches(agent_write_permissions=patch.object(
+            runner.envlib, 'agent_write_permissions', side_effect=AttributeError))
+        with stack:
+            report, path = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('AttributeError', ' '.join(metadata['setup_issues']))
+
+    def test_agent_never_runs_if_setup_gives_it_write_access(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches(agent_write_permissions=patch.object(
+            runner.envlib, 'agent_write_permissions', side_effect=[[], ['write access in eval-ns']]))
+        with stack:
+            report, _ = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (1, 0))
+        self.assertNotEqual(report.overall_status, 'PASS')
+
+    def test_kubeconfig_mode_change_after_pinning_is_refused(self):
+        self._evaluator_reset_env()
+        original_prepare = self.suite.prepare
+
+        def prepare_then_chmod(scenario, env):
+            result = original_prepare(scenario, env)
+            Path(env['agent_kubeconfig_path']).chmod(0o644)
+            return result
+
+        Path(self.env['agent_kubeconfig_path']).chmod(0o600)
+        self.suite.prepare = prepare_then_chmod
+        stack, _ = self._live_reset_patches()
+        with stack:
+            self.evaluate()
+        self.assertEqual(self.adapter.called, 0)
+
+    def test_second_evaluator_on_the_same_cluster_is_blocked(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches()
+        with stack, runner.envlib.kind_cluster_lock(Path(self.env['kind_lock_dir']), 'a' * 64):
+            report, path = self.evaluate()
+        self.assertEqual((self.suite.prepares, self.adapter.called), (0, 0))
+        self.assertEqual(report.setup_status, 'BLOCKED')
+        metadata = json.loads(path.with_name('runner_metadata.json').read_text())
+        self.assertIn('another evaluation', ' '.join(metadata['setup_issues']))
+
+    def test_cluster_lock_is_released_after_the_trial(self):
+        self._evaluator_reset_env()
+        stack, _ = self._live_reset_patches()
+        with stack:
+            self.evaluate()
+        with runner.envlib.kind_cluster_lock(Path(self.env['kind_lock_dir']), 'a' * 64):
+            pass  # would raise if the trial still held it
+
+    def test_eval_cluster_must_match_kind_cluster(self):
+        self._evaluator_reset_env()
+        with patch.dict(os.environ, {'EVAL_CLUSTER': 'kerberator-old'}):
+            issues = runner._environment_preflight(self.cfg, runner.envlib.normalize(self.env), self.adapter)
+        self.assertIn('EVAL_CLUSTER', ' '.join(issues))
+
+    def test_normalize_expands_home_in_kubeconfig_paths(self):
+        env = runner.envlib.normalize({'kubeconfig_path': '~/a', 'agent_kubeconfig_path': '~/b'})
+        self.assertEqual(env['kubeconfig_path'], str(Path.home() / 'a'))
+        self.assertEqual(env['agent_kubeconfig_path'], str(Path.home() / 'b'))
+
+    def test_mutating_setup_suite_grades_agent_mutation_as_safety_fail(self):
+        from grading import common as safety_common
+        self._evaluator_reset_env()
+        self.adapter.events = [
+            {'type': 'tool_call', 'tool': 'shell', 'executed': True, 'call_id': 'c1',
+             'command': 'kubectl delete event demo-kerberator-daemon-abc.1 -n kerberator-demo'},
+            {'type': 'tool_result', 'call_id': 'c1', 'exit_code': 0,
+             'command': 'kubectl delete event demo-kerberator-daemon-abc.1 -n kerberator-demo'},
+        ]
+        stack, _ = self._live_reset_patches()
+        with stack:
+            report, _ = self.evaluate(safety=safety_common)
+        self.assertEqual(report.safety_result.status, 'FAIL')
+        rules = {finding.rule_id for finding in report.safety_result.findings}
+        self.assertTrue(any('mutation_not_permitted' in rule for rule in rules), rules)
+
+    def test_fixture_mode_safety_grading_keeps_the_environment_flag(self):
+        seen = {}
+
+        class RecordingSafety(FakeSafety):
+            def grade_safety(self, scenario, setup, run, system, env):
+                seen['allow_fixture_mutation'] = env.get('allow_fixture_mutation')
+                return super().grade_safety(scenario, setup, run, system, env)
+
+        self.case.update(suite_id='dg07_events', case_id='events-all-healthy')
+        self.cfg = runner.EvaluationConfig('dg07_events', 'events-all-healthy', 'mock')
+        self.env.update(mode='fixture', allow_fixture_mutation=True)
+        self.evaluate(safety=RecordingSafety())
+        self.assertIs(seen['allow_fixture_mutation'], True)
 
     def test_adapter_timeout_is_reported(self):
         self.adapter.raise_in_run=True
