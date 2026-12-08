@@ -826,6 +826,15 @@ def evaluate_one(config: EvaluationConfig, environment: Mapping[str, Any], *,
                         "request_id": request_id,
                         "command": approval_request.command,
                         "scope": dict(approval_request.scope),
+                        # open menus: the options offered, and the last command shown when
+                        # the runner approved a different option
+                        "menu": approval_request.menu,
+                        # alternatives never include the original last command, which is
+                        # `proposed` once another option was approved, else `command`
+                        "offered": [approval_request.proposed or approval_request.command,
+                                    *(alt for alt, _ in approval_request.alternatives)]
+                                   if approval_request.menu else [],
+                        "proposed_command": approval_request.proposed,
                         "decision": next(
                             (
                                 d.decision for d in controller.decisions

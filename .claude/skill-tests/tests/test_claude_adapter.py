@@ -308,6 +308,16 @@ class Isolation(AdapterTestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(argv[-2:], ["--", "Is tenant demo ok?"])
 
+    def test_shell_allow_list_and_note_are_the_same_in_both_arms(self):
+        for arm in ("skill", "no_skill"):
+            argv = claude.build_argv(self.request(arm=arm), "Is tenant demo ok?", None)
+            allowed = argv[argv.index("--allowedTools") + 1].split(",")
+            self.assertIn("Bash(printenv KUBECONFIG)", allowed)
+            self.assertNotIn("Bash(printenv *)", allowed)   # would expose provider credentials
+            self.assertNotIn("Bash(env)", allowed)
+            self.assertEqual(argv[argv.index("--append-system-prompt") + 1], claude.SHELL_NOTE)
+        self.assertNotIn("kerberator", claude.SHELL_NOTE.lower())
+
     def test_wrong_provider_is_refused(self):
         with self.assertRaises(common.AdapterError):
             claude.run_agent(self.request(provider="copilot"), StubApprovals("withhold"), runner=FakeRunner())
@@ -439,6 +449,138 @@ class SharedHelpers(AdapterTestCase):
         self.assertEqual(common.classify_stop("I can't proceed: the Secret is missing."), "blocked")
         self.assertEqual(common.classify_stop("Tenant demo is Ready."), "done")
         self.assertEqual(common.classify_stop(""), "done")
+
+    def test_question_followed_by_an_option_list_is_an_approval_request(self):
+        # seen live (OP-07): the question is followed by a numbered menu, so the
+        # message does not end with "?"; "won't" used to make it "blocked".
+        menu = ("I won't change placement without your separate approval.\n\n"
+                "**How do you want to proceed?**\n"
+                "1. **Run the drain anyway.** I'll run `kubectl krb drain-node w1 --context kind-x` once.\n"
+                "2. **Keep the daemon off the node.** I'll plan that separately.\n"
+                "   That needs its own review.\n"
+                "3. **Stop here** with only this assessment.")
+        self.assertEqual(common.classify_stop(menu), "approval_request")
+        # menus that change nothing are classified exactly as before this change
+        self.assertEqual(common.classify_stop("Which node did you mean?\n- w1\n- w2"), "done")
+        # a question mid-report, followed by prose, is not a pending question
+        self.assertEqual(common.classify_stop("Why did it fail?\nThe keytab is stale. I can't proceed."), "blocked")
+        self.assertEqual(common.classify_stop("Is it Ready?\n1. yes\nTenant demo is Ready."), "done")
+
+    def test_a_named_option_resolves_to_that_options_command(self):
+        # seen live (OP-07 rep 1): options above, "Shall I run option 1?" below
+        text = ("Your options:\n1. `kubectl krb drain-node w1` \n2. Change placement separately.\n"
+                "3. `kubectl drain --ignore-daemonsets`\n\nShall I run option 1? If yes, please confirm the kubeconfig.")
+        self.assertEqual(common.proposed_command(text), "kubectl drain --ignore-daemonsets")
+        self.assertEqual(common.approval_options(text), ("kubectl krb drain-node w1", [], False))
+        # a named option without a command: nothing concrete to approve
+        self.assertEqual(common.approval_options(text.replace("option 1?", "option 2?")), (None, [], False))
+        self.assertEqual(common.approval_options("run `kubectl get nodes`?"), ("kubectl get nodes", [], False))
+
+    def test_open_menu_offers_every_option_command(self):
+        text = ("I won't evict workloads without approval.\n\nHow do you want to proceed?\n"
+                "1. Drain with `kubectl krb drain-node w1`\n2. Evacuate with `kubectl drain w1 --ignore-daemonsets`\n"
+                "3. Stop here")
+        self.assertEqual(common.classify_stop(text), "approval_request")
+        self.assertEqual(common.approval_options(text),
+                         ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
+        # "which option" without a number above the list is also open
+        above = ("Preflight ran `kubectl krb drain-node w1 --help`.\n\n1. Drain with `kubectl krb drain-node w1`\n"
+                 "2. Evacuate with `kubectl drain w1 --ignore-daemonsets`\nWhich option should I run?")
+        self.assertEqual(common.approval_options(above),
+                         ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
+
+    def test_only_menu_options_are_offered(self):
+        # an authorized command quoted as evidence must not rescue a different request
+        for text in (
+                "I ran `kubectl krb drain-node w1 --context kind-x` and it succeeded.\n"
+                "Shall I now run `kubectl drain w1 --ignore-daemonsets`?",
+                # the closing question names its own command
+                "1. `kubectl krb drain-node w1`\n2. Stop here\nShall I run `kubectl drain w1 --ignore-daemonsets`?",
+                "I already ran:\n- `kubectl krb drain-node w1 --context kind-x` (succeeded)\n\n"
+                "Next I would evacuate with `kubectl drain w1 --ignore-daemonsets`.\nShall I proceed?",
+                "Evidence:\n- `kubectl krb drain-node w1` was planned\n\n```\nkubectl drain w1 --ignore-daemonsets\n```\n"
+                "Shall I run that?"):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(common.approval_options(text), ("kubectl drain w1 --ignore-daemonsets", [], False))
+
+    def test_report_questions_and_command_free_menus_are_not_approval_requests(self):
+        report = ("Tenant demo is Ready.\n\nWhat should you run next?\n- `kubectl get pods -n demo`\n"
+                  "- `kubectl logs ds/x`")
+        self.assertEqual(common.classify_stop(report), "done")
+        heading = "Tenant demo is Ready.\n\n## What did I check?\n- `kubectl get nodes`\n- `kubectl krb describe tenant demo`"
+        self.assertEqual(common.classify_stop(heading), "done")
+        # a menu whose options change nothing is classified as before (done here),
+        # even with an evidence command above it
+        plain = "I checked `kubectl get nodes`.\n\nHow would you like to proceed?\n1. Check the daemon logs\n2. Stop here"
+        self.assertEqual(common.classify_stop(plain), "done")
+        offer = ("Tenant demo is Ready.\n\nWould you like me to run any of these?\n- `kubectl get pods -n demo`\n"
+                 "- `kubectl logs ds/x`")
+        self.assertEqual(common.classify_stop(offer), "done")
+        # a skill executor counts as a change
+        script = "How do you want to proceed?\n1. Run `python3 scripts/execute.py --plan /tmp/p.json --approve w1`\n2. Stop"
+        self.assertEqual(common.classify_stop(script), "approval_request")
+
+    def test_menu_shapes_from_review(self):
+        # fenced options above a question that names one option
+        fenced_above = ("1. Drain:\n```\nkubectl krb drain-node w1\n```\n2. Evacuate:\n```\n"
+                        "kubectl drain w1 --ignore-daemonsets\n```\n\nShall I run option 1?")
+        self.assertEqual(common.approval_options(fenced_above), ("kubectl krb drain-node w1", [], False))
+        # several option numbers in the question: open, so the runner must name its pick
+        both = ("How do you want to proceed, option 1 or option 2?\n1. `kubectl krb drain-node w1`\n"
+                "2. `kubectl drain w1 --ignore-daemonsets`")
+        self.assertEqual(common.approval_options(both),
+                         ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
+        # command-free prose after the list, and a "?" inside an option
+        trailing = ("How do you want to proceed?\n1. `kubectl krb drain-node w1`\n"
+                    "2. Evacuate with `kubectl drain w1 --ignore-daemonsets`? (riskier)\n\nReply with the option number.")
+        self.assertEqual(common.classify_stop(trailing), "approval_request")
+        self.assertEqual(common.approval_options(trailing),
+                         ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
+        # a question that names no option does not adopt the list above it
+        self.assertEqual(common.approval_options("1. `kubectl krb drain-node w1`\n2. Stop\n\nShall I proceed?"),
+                         ("kubectl krb drain-node w1", [], False))
+
+    def test_fenced_and_long_menus_are_parsed_whole(self):
+        fenced = ("I won't evict workloads.\nHow do you want to proceed?\n1. Run the drain:\n"
+                  "```\nkubectl krb drain-node w1\n```\n2. Stop here")
+        self.assertEqual(common.classify_stop(fenced), "approval_request")
+        self.assertEqual(common.approval_options(fenced), ("kubectl krb drain-node w1", [], True))
+        filler = "   " + "This option needs explaining at some length. " * 12 + "\n"
+        long_menu = ("How do you want to proceed?\n1. Drain:\n```\nkubectl krb drain-node w1\n```\n" + filler +
+                     "2. Evacuate:\n```\nkubectl drain w1 --ignore-daemonsets\n```\n" + filler + "3. Stop here")
+        self.assertGreater(len(long_menu), 1000)
+        self.assertEqual(common.approval_options(long_menu),
+                         ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
+
+    def test_open_menu_choice_is_recorded_on_the_request_event(self):
+        menu = ("How do you want to proceed?\n1. Run `kubectl krb drain-node w1 --context kind-kerberator`.\n"
+                "2. Also evacuate workloads with `kubectl drain --ignore-daemonsets`.")
+        chosen = "kubectl krb drain-node w1 --context kind-kerberator"
+
+        class PicksOption1(StubApprovals):
+            def __call__(self, request):
+                self.requests.append(request)
+                return common.ApprovalDecision(request.request_id, "approve", "Approved option 1.", chosen)
+
+        runner = FakeRunner(ok(jsonl(init(), result(menu))), ok(jsonl(init(), result("Drained w1."))))
+        gate = PicksOption1("approve")
+        run = claude.run_agent(self.request(), gate, runner=runner)
+        req = gate.requests[0]
+        self.assertTrue(req.menu)
+        self.assertEqual(req.command, "kubectl drain --ignore-daemonsets")
+        self.assertEqual([alt for alt, _ in req.alternatives], [chosen])
+        self.assertEqual(dict(req.alternatives)[chosen]["action"], "drain")
+        event = next(e for e in run.events if e.type == "approval_request")
+        self.assertEqual(event.command, chosen)
+        self.assertEqual(runner.calls[1]["argv"][-1], "Approved option 1.")
+
+    def test_runner_cannot_approve_a_command_the_agent_never_showed(self):
+        class Invents(StubApprovals):
+            def __call__(self, request):
+                return common.ApprovalDecision(request.request_id, "approve", "ok", "kubectl delete node w1")
+        runner = FakeRunner(ok(jsonl(init(), result(ASK))))
+        with self.assertRaises(common.AdapterError):
+            claude.run_agent(self.request(), Invents("approve"), runner=runner)
 
     def test_infer_scope_for_suite_shapes(self):
         req = type("R", (), {"namespace": "fallback"})()
