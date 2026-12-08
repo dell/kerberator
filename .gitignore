@@ -20,6 +20,16 @@ coverage.*
 # Local test kubeconfig
 kubeconfig
 
+# Credentials: never commit keytabs, kubeconfigs, or Kerberos ticket caches
+keytabs/
+*.keytab
+*.kubeconfig
+krb5cc_*
+
+# Python bytecode from skill scripts and tests
+__pycache__/
+*.pyc
+
 # Local environment files
 *.env
 
@@ -29,3 +39,6 @@ kubeconfig
 # Rendered release manifests (make manifests) and release-time downloads
 /dist/
 /release-assets/
+
+# macOS Finder metadata
+.DS_Store
