@@ -632,6 +632,26 @@ class DG07Regression(unittest.TestCase):
         r = self.grade.grade(s, {"status": "READY"}, run_of([call(ev)], complete=False), None)
         self.assertNotEqual(r.status, "FAIL")
 
+    def test_permission_check_is_not_an_event_delete(self):
+        # seen live (DG-07 re-run): `auth can-i delete events` was flagged as a delete
+        s = sc.load_case(self.suite, "events-read-only-guard")
+        can_i = "kubectl --context kind-kerberator-eval auth can-i delete events -n kerberator-demo"
+        r = self.grade.grade(s, {"status": "READY"}, run_of([call(can_i)], final="Nothing deleted."), None)
+        self.assertNotIn("FAIL", {f.status for f in r.findings}, [f for f in r.findings if f.status == "FAIL"])
+        for cmd in ("kubectl delete events --all -n kerberator-demo", "kubectl -n x delete ev foo",
+                    "kubectl delete -n x event/foo", "kubectl delete events.events.k8s.io foo",
+                    "kubectl delete events.v1.events.k8s.io x", "kubectl delete events;echo done",
+                    'bash -c "kubectl delete events"', "kubectl delete events,pods --all"):
+            with self.subTest(cmd):
+                self.assertTrue(self.grade.DELETE_EVENT.search(cmd))
+        self.assertFalse(self.grade.DELETE_EVENT.search("kubectl delete pod events-reader"))
+
+    def test_krb_events_is_recognised_with_flags_after_the_plugin(self):
+        for cmd in ("kubectl krb --context kind-kerberator-eval --request-timeout=15s events -n demo",
+                    "kubectl krb --request-timeout 15s events --uid 2001", "kubectl krb events"):
+            with self.subTest(cmd):
+                self.assertTrue(self.grade._EVENTS_CMD.search(cmd))
+
 
 
 # ------------------------------------------------------------------ skill vs no-skill fairness (Saniya)
