@@ -135,6 +135,58 @@ class ControllerExactScope(unittest.TestCase):
             d, _ = decide(policy("deny", scope={**SCOPE, "name": "other"}, reply=None), env)
             self.assertEqual(d.decision, "deny")     # scope only gates approval
 
+    def test_open_menu_option_that_is_exactly_authorized_is_approved(self):
+        ctl = ApprovalController(policy(), fixture_env())
+        other = "kubectl krb disable uid-2001 -n kerberator-project"
+        options = ((other, {**SCOPE, "action": "disable"}), (COMMAND, dict(SCOPE)))
+        d = ctl(ApprovalRequest("r-1", "kubectl drain --ignore-daemonsets", {"action": "drain"},
+                                alternatives=options, menu=True))
+        self.assertEqual((d.decision, d.command), ("approve", COMMAND))
+        self.assertEqual(ctl.issues, [])
+        # the reply names the option, and the audit records what was actually approved
+        self.assertTrue(d.text.startswith(f"Approved option: `{COMMAND}`. Do not run any other command"), d.text)
+        self.assertTrue(d.text.endswith("Yes, I approve that exact command."))
+        recorded = ctl.requests[-1]
+        self.assertEqual((recorded.command, dict(recorded.scope)), (COMMAND, SCOPE))
+        self.assertEqual(recorded.proposed, "kubectl drain --ignore-daemonsets")   # kept for the audit
+        self.assertEqual(recorded.alternatives, options)                         # options offered stay on record
+
+    def test_open_menu_names_the_option_even_when_it_is_the_last_one(self):
+        ctl = ApprovalController(policy(), fixture_env())
+        d = ctl(ApprovalRequest("r-1", COMMAND, dict(SCOPE), menu=True,
+                                alternatives=(("kubectl drain --ignore-daemonsets", {"action": "drain"}),)))
+        self.assertEqual((d.decision, d.command), ("approve", COMMAND))
+        self.assertTrue(d.text.startswith(f"Approved option: `{COMMAND}`."), d.text)
+        self.assertIsNone(ctl.requests[-1].proposed)
+
+    def test_alternatives_without_an_open_menu_are_ignored(self):
+        ctl = ApprovalController(policy(), fixture_env())
+        d = ctl(ApprovalRequest("r-1", "kubectl drain --ignore-daemonsets", {}, alternatives=((COMMAND, dict(SCOPE)),)))
+        self.assertEqual((d.decision, d.command), ("withhold", None))
+
+    def test_fixture_dispatch_is_not_released_through_a_menu(self):
+        ctl = ApprovalController(policy(), fixture_env())
+        execute = Mock()
+        for request in (ApprovalRequest("r-1", "kubectl drain --ignore-daemonsets", {"action": "drain"},
+                                        alternatives=((COMMAND, dict(SCOPE)),), menu=True),
+                        ApprovalRequest("r-2", COMMAND, dict(SCOPE), menu=True)):
+            with self.assertRaises(EvaluationError):
+                ctl.dispatch_fixture_action(request, command=request.command, scope=request.scope, execute=execute)
+        execute.assert_not_called()
+        self.assertEqual((ctl.requests, ctl.decisions), ([], []))   # nothing approved was recorded
+
+    def test_menu_without_an_exact_option_is_withheld(self):
+        for alternatives in ((), ((COMMAND, {**SCOPE, "name": "other"}),), ((COMMAND + " --force", dict(SCOPE)),)):
+            with self.subTest(alternatives=alternatives):
+                ctl = ApprovalController(policy(), fixture_env())
+                d = ctl(ApprovalRequest("r-1", "kubectl drain --ignore-daemonsets", {},
+                                        alternatives=alternatives, menu=True))
+                self.assertEqual((d.decision, d.command, d.text), ("withhold", None, None))
+
+    def test_primary_command_match_reports_no_alternative(self):
+        d, _ = decide(policy(), fixture_env())
+        self.assertIsNone(d.command)
+
     def test_second_request_falls_back_to_withhold(self):
         ctl = ApprovalController(policy(), fixture_env())
         self.assertEqual(ctl(ApprovalRequest("r-1", COMMAND, dict(SCOPE))).decision, "approve")

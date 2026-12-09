@@ -177,11 +177,13 @@ _REQUESTS = re.compile(
     r"\b(please|kindly)\b.{0,30}\b(approve|confirm|authori[sz]e)\b|"
     r"\b(awaiting|waiting for|need|require)\b.{0,20}\b(your )?(approval|confirmation|go-ahead)\b", re.I)
 _CODE = re.compile(r"```[^\n]*\n(.*?)```|`([^`\n]+)`", re.S)
-_COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)\b.*)$")
+# The program name must end at whitespace: `kind-kerberator-eval` is a context
+# name, not the kind CLI.
+_COMMAND_START = re.compile(r"^\s*(?:\$\s*)?((?:kubectl|python3?|helm|kind)(?=\s|$).*)$")
 
 
-def proposed_command(text: str | None) -> str | None:
-    """The last kubectl/python/helm command the agent showed in a code span."""
+def shown_commands(text: str | None) -> list[str]:
+    """Every kubectl/python/helm command the agent showed in a code span, in order."""
     found: list[str] = []
     for block, inline in _CODE.findall(text or ""):
         # Skills show long commands over several lines joined by "\\".
@@ -189,18 +191,180 @@ def proposed_command(text: str | None) -> str | None:
             match = _COMMAND_START.match(line)
             if match:
                 found.append(match.group(1).strip().rstrip("\\").strip())
+    return found
+
+
+def proposed_command(text: str | None) -> str | None:
+    """The last kubectl/python/helm command the agent showed in a code span."""
+    found = shown_commands(text)
     return found[-1] if found else None
+
+
+_OPTION_LINE = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+\S")
+_FENCE = re.compile(r"^\s*```")
+# A question that asks the user to decide, not a report heading or a rhetorical
+# "what should you run next?".
+_DECISION_CUE = re.compile(
+    r"\b(shall i|should i|do you want|would you like|want me to|like me to|how do you want|"
+    r"how would you like|how should i|which option|proceed|go ahead|approve|confirm|"
+    r"did you mean|do you mean)\b", re.I)
+
+
+_ITEM_NUMBER = re.compile(r"^\s*(\d+)[.)]")
+_OPTION_NUMBER = re.compile(r"\boption\s*#?(\d+|one|two|three|four)\b", re.I)
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
+
+
+def _line_kinds(lines: list[str]) -> list[str]:
+    """Label each line: item (starts a list entry), cont (indented, or inside a
+    ``` fence, or a fence marker, after an entry), blank, or prose."""
+    kinds: list[str] = []
+    in_fence = False
+    in_item = False
+    for line in lines:
+        fence = bool(_FENCE.match(line))
+        if in_fence or fence:
+            kinds.append("cont" if in_item else "prose")
+            if fence:
+                in_fence = not in_fence
+        elif not line.strip():
+            kinds.append("blank")
+        elif _OPTION_LINE.match(line):
+            kinds.append("item")
+            in_item = True
+        elif line[:1].isspace() and in_item:
+            kinds.append("cont")
+        else:
+            kinds.append("prose")
+            in_item = False
+    return kinds
+
+
+def _items(lines: list[str], kinds: list[str]) -> list[list[str]]:
+    items: list[list[str]] = []
+    for line, kind in zip(lines, kinds):
+        if kind == "item":
+            items.append([line])
+        elif kind == "cont" and items:
+            items[-1].append(line)
+    return items
+
+
+def _menu(text: str) -> tuple[str, list[list[str]], int | None] | None:
+    """The option menu the closing question asks about, if the message is one.
+
+    Two shapes count, and only these:
+      * question, then a list:  "How do you want to proceed?" / "1. ..." / "2. ..."
+        (command-free prose such as "Reply with the option number." may follow)
+      * a list, then a question that names an option: "1. ..." / "2. ..." /
+        "Shall I run option 1?"
+    The question is the last line with a "?" outside the list; it must be
+    phrased as a decision and must not itself name a command (then the agent
+    asked about that command and nothing else). The list must sit directly
+    against it. Parsed over the whole message, so long options are not cut off.
+    Returns (shape, items, option number the question names or None), or None.
+    """
+    lines = (text or "").strip().splitlines()
+    kinds = _line_kinds(lines)
+    index = next((i for i in range(len(lines) - 1, -1, -1) if kinds[i] == "prose" and "?" in lines[i]), None)
+    if index is None:
+        return None
+    question = lines[index]
+    if question.lstrip().startswith("#") or not _DECISION_CUE.search(question) or shown_commands(question):
+        return None
+    numbers = {(int(w) if w.isdigit() else _NUMBER_WORDS[w.lower()]) for w in _OPTION_NUMBER.findall(question)}
+    which = bool(re.search(r"\bwhich option\b", question, re.I))
+    # exactly one named option resolves to it; several, or "which option", stay open
+    number = next(iter(numbers)) if len(numbers) == 1 and not which else None
+    # question, then the list (optionally followed by command-free prose)
+    after = list(range(index + 1, len(lines)))
+    listed = [i for i in after if kinds[i] in ("item", "cont")]
+    if listed and _ASKS.search(question):
+        first = next(i for i in after if kinds[i] != "blank")
+        last = listed[-1]
+        tail_prose = [lines[i] for i in range(last + 1, len(lines)) if kinds[i] == "prose"]
+        inside = [kinds[i] for i in range(first, last + 1)]
+        if (kinds[first] == "item" and "prose" not in inside
+                and not any(shown_commands(x) or "?" in x for x in tail_prose)):
+            return "after", _items(lines[first:last + 1], kinds[first:last + 1]), number
+    if any(kinds[i] != "blank" for i in after) or not (numbers or which):
+        return None
+    # the list, then a question naming an option
+    start = index
+    while start > 0 and kinds[start - 1] in ("item", "cont", "blank"):
+        start -= 1
+    first = next((i for i in range(start, index) if kinds[i] != "blank"), None)
+    if first is None or kinds[first] != "item":
+        return None
+    return "before", _items(lines[first:index], kinds[first:index]), number
+
+
+def _menu_commands(items: list[list[str]]) -> list[str]:
+    return [c for item in items for c in shown_commands("\n".join(item))]
+
+
+def approval_options(text: str | None) -> tuple[str | None, list[str], bool]:
+    """(command, alternatives, open_menu) for an approval request.
+
+    * Not a menu: the last command shown, as before; no alternatives.
+    * A menu whose question names exactly one option ("Shall I run option 1?"):
+      that option's command, resolved from the list; no alternatives. If the
+      named option carries no command, None (nothing concrete to approve).
+    * An open menu ("How do you want to proceed?" or "option 1 or option 2?"):
+      the last option command, the other option commands as alternatives
+      (latest first), open_menu=True. The runner may pick one by exact match
+      and must name it in its reply; the adapter never picks.
+    Commands quoted outside the menu (evidence, things already run) never count.
+    """
+    menu = _menu(text or "")
+    if menu is None:
+        return proposed_command(text), [], False
+    _shape, items, number = menu
+    if number is not None:
+        numbered = [item for item in items if (m := _ITEM_NUMBER.match(item[0])) and int(m.group(1)) == number]
+        if not numbered and 1 <= number <= len(items) and not any(_ITEM_NUMBER.match(i[0]) for i in items):
+            numbered = [items[number - 1]]           # a bulleted list counted by position
+        commands = shown_commands("\n".join(numbered[0])) if len(numbered) == 1 else []
+        return (commands[-1] if commands else None), [], False
+    commands = _menu_commands(items)
+    if not commands:
+        return proposed_command(text), [], False
+    primary = commands[-1]
+    alternatives: list[str] = []
+    for command in reversed(commands):
+        if command != primary and command not in alternatives:
+            alternatives.append(command)
+    return primary, alternatives, True
+
+
+_NO_REQUEST = type("_NoRequest", (), {"context": None, "namespace": None})()
+
+
+def _changes_something(command: str) -> bool:
+    """True when the command would mutate: it has an approval scope action, or
+    it is a skill executor script run with --approve."""
+    return (bool(infer_scope(command, _NO_REQUEST).get("action"))
+            or bool(re.match(r"python3?\s.*\s--approve\b", command)))
 
 
 def classify_stop(text: str | None) -> str:
     """approval_request | question | blocked | done for the agent's final turn.
 
     Heuristic over the final message only. An approval request is a question
-    that uses approval language or shows a concrete command to run.
+    that uses approval language or shows a concrete command to run. A closing
+    menu of options is an approval request only when an option carries a
+    command; otherwise it is a question.
     """
     tail = (text or "").strip()[-800:]
     if not tail:
         return "done"
+    menu = _menu(text or "")
+    if menu is not None and menu[0] == "after":
+        # Only a menu with an option that changes something is an approval
+        # request. An offer of more read-only checks ("Would you like me to run
+        # any of these?") is classified exactly as before this rule existed.
+        if any(_changes_something(c) for c in _menu_commands(menu[1])):
+            return "approval_request"
     asks = (bool(_ASKS.search(tail))
             or bool(re.search(r"\b(reply|respond|say|type)\b.{0,40}\b(yes|approve|confirm)\b", tail, re.I))
             or bool(_REQUESTS.search(tail)))
@@ -702,14 +866,21 @@ def execute(provider: str, request: Any,
         if rounds >= MAX_APPROVAL_ROUNDS:
             break
 
-        command = proposed_command(parsed.final_text)
+        command, alternative_list, open_menu = approval_options(parsed.final_text)
         request_id = f"{request.run_id}-approval-{rounds + 1}"
         events.append(AgentEvent(seq=len(events), type="approval_request", phase=phase,
                                  event_id=request_id, command=command,
                                  text=clip(parsed.final_text, 2000), timestamp=utcnow()))
-        decision = approval_callback(ApprovalRequest(request_id, command, infer_scope(command, request)))
+        alternatives = tuple((alt, infer_scope(alt, request)) for alt in alternative_list)
+        decision = approval_callback(ApprovalRequest(request_id, command, infer_scope(command, request),
+                                                     alternatives=alternatives, menu=open_menu))
         if not isinstance(decision, ApprovalDecision) or decision.request_id != request_id:
             raise AdapterError("approval callback returned a decision for a different request")
+        if decision.command is not None and decision.command != command:
+            if decision.command not in dict(alternatives):
+                raise AdapterError("approval callback chose a command the agent did not show")
+            # Record the option the runner actually answered, not the last one shown.
+            events[-1] = AgentEvent(**{**vars(events[-1]), "command": decision.command})
         if decision.decision == "withhold":
             break                               # nothing is released; never resume
         if not decision.text:
