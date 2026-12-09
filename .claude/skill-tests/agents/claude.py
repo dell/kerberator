@@ -192,4 +192,7 @@ def parse(stdout: str) -> common.ParsedPhase:
 def run_agent(request: Any, approval_callback: Callable[[ApprovalRequest], ApprovalDecision],
               *, runner: common.Runner | None = None) -> AgentRun:
     return common.execute(PROVIDER, request, approval_callback,
-                          build_argv=build_argv, parse=parse, runner=runner)
+                          build_argv=build_argv, parse=parse, runner=runner,
+                          # a resumed session reports total_cost_usd for the whole session so far,
+                          # while its token counts cover only that call
+                          cumulative_usage_keys=frozenset({"total_cost_usd"}))

@@ -782,7 +782,8 @@ def execute(provider: str, request: Any,
             extra_env: dict | None = None,
             skill_dir: str = ".claude/skills",
             parse_stderr: Callable[[str, ParsedPhase], None] | None = None,
-            usage_is_cumulative: bool = False) -> AgentRun:
+            usage_is_cumulative: bool = False,
+            cumulative_usage_keys: frozenset[str] = frozenset()) -> AgentRun:
     """Run the agent, stop at each approval request, resume per the decision.
 
     `initial_session` is a session name the provider lets us choose up front
@@ -791,7 +792,15 @@ def execute(provider: str, request: Any,
     the CLI's stderr (Codex reports commands it refused to run only there).
     `usage_is_cumulative`: each call reports the session's running total
     (Copilot), so the latest value is kept instead of summing phases.
+    `cumulative_usage_keys`: keys that are a running session total even though
+    the rest of the usage is per call (Claude Code's total_cost_usd); the latest
+    value is kept for these and the other keys are summed. If a phase resumes into
+    a different session, the earlier session's last total is added; if any phase
+    reports no value, the key is dropped so the total shows as missing rather
+    than understated. Mutually exclusive with `usage_is_cumulative`.
     """
+    if usage_is_cumulative and cumulative_usage_keys:
+        raise AdapterError("usage_is_cumulative and cumulative_usage_keys are mutually exclusive")
     if request.provider != provider:
         raise AdapterError(f"request is for provider {request.provider!r}, not {provider!r}")
     if request.mode != "fixture" and (
@@ -812,6 +821,9 @@ def execute(provider: str, request: Any,
     events: list[AgentEvent] = []
     refs: list[str] = []
     usage: dict = {}
+    # per cumulative key: closed-session totals, the open session and its latest total
+    running: dict = {k: {"closed": 0, "session": None, "latest": None} for k in cumulative_usage_keys}
+    missing: set = set()
     session = initial_session
     seen_session: str | None = None
     model = cli_version = None
@@ -846,7 +858,19 @@ def execute(provider: str, request: Any,
         if usage_is_cumulative and parsed.usage:
             usage = dict(parsed.usage)
         else:
-            _add_usage(usage, parsed.usage)
+            part = parsed.usage or {}
+            _add_usage(usage, {k: v for k, v in part.items() if k not in cumulative_usage_keys})
+            for key, track in running.items():
+                value = part.get(key)
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    missing.add(key)            # this phase's cost is unknown
+                    continue
+                if track["latest"] is not None and parsed.session_id != track["session"]:
+                    track["closed"] += track["latest"]   # resumed into a different session
+                track["session"], track["latest"] = parsed.session_id, value
+                usage[key] = track["closed"] + value
+            for key in missing:
+                usage.pop(key, None)
         for kwargs in parsed.events:
             events.append(AgentEvent(seq=len(events), phase=phase, **kwargs))
         if parsed.issues or not parsed.finished:
