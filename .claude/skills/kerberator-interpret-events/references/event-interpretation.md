@@ -19,19 +19,22 @@ This is the shared reference for interpreting Kerberator events. The examples be
 
 ### `KerberosMintSucceeded`
 
-**Reports:** The daemon reported a successful mint on the involved node at the event time.
+**Reports:** The daemon reported a successful mint on the involved node at the event time. Message: `Minted ccache for uid=<uid> principal=<principal>`.
 
-**Establishes:** A successful mint on that node at that time.
+**Establishes:** `kinit` with the Principal's keytab succeeded for that UID on that node at that time, and the daemon wrote the ticket cache (ccache).
 
-**Does not establish:** That the ticket is still valid, that other nodes succeeded, or that the current keytab works. A success before the Principal's `status.keytabObservedAt` describes the previous observed keytab, not the current keytab.
+**Does not establish:** That the ticket cache is still valid now or will renew successfully, that other nodes succeeded, or that the current keytab works. A success before the Principal's `status.keytabObservedAt` describes the previous observed keytab, not the current keytab.
 
 **Correlate with:** Full Event timestamps and count/series, the uniquely correlated Principal/Tenant/daemon Pod, per-node Principal status, and `status.keytabObservedAt`.
 
 ### `KerberosMintFailed`
 
-**Reports:** A daemon reported a failure while minting Kerberos credentials for a Principal. The full event message may contain the underlying error.
+**Reports:** A daemon reported a failure while minting Kerberos credentials for a Principal. Message: `kinit failed for uid=<uid> principal=<principal>: <error>`. Despite the prefix, `<error>` names the step that failed:
+- `kinit failed: ... (output: ...)`: Kerberos authentication itself failed, with kinit's output (a keytab that exists but can't be read also ends here);
+- `invalid ticket request: ...`: the request was incomplete (no principal, keytab path or cache path, or a negative UID), so kinit never ran;
+- `failed to chown cache file ...` or `failed to chmod cache file ...`: kinit succeeded, but setting the ticket cache's owner or mode failed.
 
-**Establishes:** The reported mint attempt failed at the time represented by the event.
+**Establishes:** The mint attempt on that node failed at the time represented by the event, at the step named in the message. Contrast `KerberosKeytabMissing`, where no keytab file existed at the path and no mint was attempted.
 
 **Does not establish:** The root cause by itself; that the keytab KVNO is wrong; that the KDC is unreachable; that every node failed; or that the Principal is still failing now.
 
@@ -39,9 +42,9 @@ This is the shared reference for interpreting Kerberator events. The examples be
 
 ### `KerberosKeytabMissing`
 
-**Reports:** The event message reports a missing keytab condition.
+**Reports:** The event message reports a missing keytab condition. Message: `Keytab missing for uid=<uid> principal=<principal> at path=<path>`.
 
-**Establishes:** The component emitted an event reporting that condition at the event time.
+**Establishes:** At the event time the daemon found no keytab file at the expected path on that node, so it did not run `kinit` for that UID.
 
 **Does not establish:** That the keytab is still missing, that all nodes are affected, or why it was missing.
 
@@ -67,6 +70,20 @@ This is the shared reference for interpreting Kerberator events. The examples be
 
 **Correlate with:** Full message, timestamps and count/series, uniquely correlated UID/namespace/Tenant/daemon Pod when present, current Principal status, and the node-targeting or cache-pruning workflow that produced the event.
 
+## Next steps by error
+
+Use the full message, never the reason alone. These point to the next read-only check and the workflow that would address the cause; this skill does not perform the fix.
+
+| Message contains | Likely meaning | Next check | Workflow that fixes it |
+|---|---|---|---|
+| `Password incorrect`, `Preauthentication failed`, `Key version number` | The keytab's key no longer matches the KDC (for example after a password change or re-export) | Compare the keytab Secret's KVNO with the KDC's (`kerberator-diagnose-auth-failure`). Don't conclude KVNO drift without that comparison | `kerberator-rotate-keytab` |
+| `Cannot contact any KDC`, `Cannot find KDC`, connection refused or timed out | The KDC is unreachable from the node | Tenant KDC settings and reachability (`kerberator-diagnose-tenant`) | Fix the KDC or the Tenant's KDC settings (`kerberator-update-tenant-principal`) |
+| `Client not found in Kerberos database` | The principal name doesn't exist in the realm | The Principal's principal name and realm (`kerberator-diagnose-auth-failure`) | Correct the Principal or create it on the KDC |
+| `Key table entry not found` | The keytab has no entry for that principal, key version or encryption type; often a wrong principal name or enctype rather than a password change | Compare the principals and enctypes the keytab holds (metadata only) with the Principal's `spec.principal` (`kerberator-diagnose-auth-failure`) | Correct the principal name, or re-export a keytab that contains it (`kerberator-rotate-keytab`) |
+| `failed to chown cache file`, `failed to chmod cache file` | kinit succeeded, but the daemon couldn't set the ticket cache's owner or mode | The daemon logs and the Tenant's `hostCachePath` (`kerberator-diagnose-auth-failure`) | Fix node permissions, or the cache path (`kerberator-update-tenant-principal`) |
+| `invalid ticket request` | The daemon's request was incomplete (no principal, keytab path or cache path, or a negative UID), so kinit never ran | The Principal and Tenant specs for those values (`kerberator-diagnose-auth-failure`) | Correct the Principal or Tenant spec (`kerberator-update-tenant-principal`) |
+| `Keytab missing for uid=` (reason `KerberosKeytabMissing`) | No keytab file at the expected path | The Principal's keytab Secret reference and whether the Secret exists, without printing its data (`kerberator-diagnose-auth-failure`) | Restore the Secret or fix the reference |
+
 ## Common overclaims to avoid
 
 | Event evidence | Do not conclude |
@@ -88,3 +105,7 @@ This is the shared reference for interpreting Kerberator events. The examples be
 If the reason is unknown, preserve the exact reason and full message, and state that its semantics are not established by this reference. Retrieve it with a namespace-scoped, read-only `kubectl get events` command that has a finite `--request-timeout`; check the event-producing code or version-matched documentation before interpreting it.
 
 If event access is forbidden, times out, or the API server is unavailable, report that event evidence could not be retrieved. Do not describe the result as an empty event list.
+
+## Event retention
+
+The API server deletes events after its event TTL (`kube-apiserver --event-ttl`, one hour by default). Missing older events usually means they aged out, not that the condition never happened. Operators are not expected to delete events by hand; doing so removes diagnostic evidence.

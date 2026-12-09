@@ -23,12 +23,15 @@ This skill is read-only. It does not remediate event causes or modify cluster re
 - Do not invent event fields, timestamps, reasons, or command output.
 - Events may describe earlier attempts. Check timestamps, count, and series before calling them current or recurring.
 - Give every Kubernetes request a finite `--request-timeout`, such as `15s`. If it times out, report that as unavailable evidence; it does not mean that no events exist.
+- If asked to delete or clear events, don't. Explain that viewing events (`kubectl krb events`, `kubectl get events`) never deletes them, and that the API server removes events on its own after its event TTL (`--event-ttl`, one hour by default), so old events age out without anyone deleting them. Deleting Event objects is not a Kerberator operation and loses diagnostic evidence. If the user insists, you may say that `kubectl delete event` exists, but do not run it without separate, explicit authorization for that exact command.
 
 ## Workflow
 
 ### 1. Establish scope
 
 Use the selected context and the identified namespace. If either is unclear, ask which context or namespace to inspect. Do not switch context. Do not use `-A` unless the user requests a cross-namespace review.
+
+Users often give a Tenant name where a namespace is expected ("the demo namespace" when Tenant `demo` lives in `kerberator-demo`). If the named namespace is forbidden, does not exist, or has no Kerberator daemon Pods, don't stop at the error. Candidate namespaces are the name as given and the selected context's default namespace (`kubectl config view --minify -o jsonpath='{..namespace}'`). For each, check what you can read (`kubectl --request-timeout=15s auth can-i --list -n <candidate>`) and whether a Tenant with that name exists there (`kubectl --request-timeout=15s get tenants -n <candidate>`). If you are allowed to list Tenants across namespaces, `kubectl --request-timeout=15s get tenants -A` is an acceptable read-only lookup for resolving the name; the no-`-A` rule above applies to event queries. If exactly one Tenant matches, use its namespace and say so in the report ("Tenant `demo` is in namespace `kerberator-demo`; showing events there"). If none or several match, report what you found and ask.
 
 If a Principal is identified, record its namespace, name, UID, and Tenant reference from read-only Principal/Tenant inspection. A shared UID across Tenants in one namespace is possible, so UID is only one correlation value.
 
@@ -95,6 +98,8 @@ Group events by uniquely correlated Principal and Tenant, and order them chronol
 
 Explain what the reason and full message report, what the observation establishes, what it does not establish, and which read-only evidence would reduce uncertainty. An event is evidence of a reported occurrence, not automatically proof of current state, successful recovery, or root cause.
 
+State each reason's meaning in plain words in the report, even when the events look healthy; don't just list reasons. The reference gives the meaning of each one. For example, `KerberosMintSucceeded` means `kinit` succeeded for that UID on that node at that time, and it does not prove the ticket cache is still valid now or will renew. `KerberosMintFailed` means the daemon's mint step returned an error, and the full message says which part failed: `kinit failed: ...` (Kerberos itself, with kinit's output), `invalid ticket request: ...` (the request was rejected before kinit ran), or `failed to chown`/`failed to chmod` (kinit succeeded, but setting up the ticket cache file failed). That differs from `KerberosKeytabMissing`, where no keytab file existed at the path and no mint was attempted.
+
 ### 6. Correlate with current state when relevant
 
 When asked why a resource is unhealthy or whether an event's condition is still present, correlate events with current read-only resource status. Use the relevant inspection workflow or `kubectl krb describe` for the affected resource. Keep event evidence and current status separate. If they disagree, report both with timestamps.
@@ -108,6 +113,6 @@ Use this structure:
 3. **Ownership:** The namespace/Tenant/daemon-Pod correlation, or an explicit ambiguity.
 4. **What they establish:** The narrow factual conclusion supported by each event.
 5. **What they do not establish:** Current state, root cause, successful recovery, or other unsupported conclusions.
-6. **Next checks:** Specific read-only checks that could resolve remaining uncertainty.
+6. **Next checks:** Specific read-only checks that could resolve remaining uncertainty, and the workflow that would address the likely cause. Use the error text in the full message (see "Next steps by error" in the reference). For example, a `Password incorrect` or `Preauthentication failed` mint failure points to a keytab that no longer matches the KDC: confirm with a KVNO comparison (`kerberator-diagnose-auth-failure`), and if confirmed, the fix is a keytab rotation (`kerberator-rotate-keytab`). This skill does not perform the fix.
 
 If no relevant events are returned, say no matching events were returned for the queried scope and context. A timeout or access failure means evidence was unavailable, not that no event exists.
