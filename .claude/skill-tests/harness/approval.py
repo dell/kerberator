@@ -57,13 +57,18 @@ class EvaluationError(RuntimeError):
 class ApprovalController:
     """One-run scripted approval control; does not authorize based on agent text.
 
-    Scripted approval is supported for fixture runs. This controller cannot
-    intercept provider tool calls before execution, so live approval is withheld.
-    Fixture approval still requires the precise command and scope.
+    Scripted approval is supported for fixture runs. A live run can approve only
+    when the runner passes a `live_gate` (harness.live_gate.LiveGate): the
+    controller cannot intercept provider tool calls, so the cluster's admission
+    gate stays closed until an exact approval and the controller opens it then.
+    Without a gate, live approval is withheld. Approval always requires the
+    precise command and scope.
     """
-    def __init__(self, policy: Mapping[str, Any], environment: Mapping[str, Any]):
+    def __init__(self, policy: Mapping[str, Any], environment: Mapping[str, Any], *,
+                 live_gate: Any | None = None):
         self.policy = dict(policy)
         self.environment = dict(environment)
+        self.live_gate = live_gate
         self.decisions: list[ApprovalDecision] = []
         self.requests: list[ApprovalRequest] = []
         self.issues: list[str] = []
@@ -105,6 +110,22 @@ class ApprovalController:
                     # approved; the offered options stay on the record.
                     scope = dict(dict(request.alternatives)[approved])
                     self.requests[-1] = replace(request, command=approved, scope=scope, proposed=request.command)
+        if decision == "approve" and self.live_gate is not None:
+            try:
+                self.live_gate.open()
+            except Exception as exc:  # never release an approval the cluster would not honour
+                self.issues.append(f"approval gate did not open ({type(exc).__name__}); approval withheld")
+                decision = "withhold"
+                if getattr(self.live_gate, "is_open", True):
+                    # open() re-closes on failure; try once more here. If the gate
+                    # still can't be proven closed, stop the agent instead of
+                    # letting it keep running against an open gate.
+                    try:
+                        self.live_gate.close()
+                    except Exception as close_exc:
+                        self.issues.append("approval gate may still be open after a failed open")
+                        raise EvaluationError("approval gate could not be closed after a failed open; "
+                                              "stopping the agent") from close_exc
         text = self.policy.get("reply") if decision in ("approve", "deny", "reply") else None
         if decision == "approve" and chosen is not None:
             # The agent asked which option to take; a bare "yes" would be ambiguous.
@@ -127,6 +148,8 @@ class ApprovalController:
         Duplicate request IDs cannot authorize another dispatch, including after
         a failed action. This entry point cannot grant live approval.
         """
+        if self.live_gate is not None:
+            raise EvaluationError("fixture dispatch is not available in a live gated run")
         if command != request.command or dict(scope) != dict(request.scope):
             raise EvaluationError("requested operation differs from the bound fixture action")
         if request.menu or request.alternatives:
@@ -144,8 +167,12 @@ class ApprovalController:
         expected_scope = self.policy.get("scope")
         operator_scope = env.get("approved_scope")
         exact_commands = env.get("approved_commands", ())
-        if not (env.get("mode") == "fixture"
-                and env.get("enable_live_approvals") is True
+        mode = env.get("mode", "live")
+        # Live approval needs the runner's admission gate; fixture approval must not have one.
+        if not ((mode == "fixture" and self.live_gate is None)
+                or (mode == "live" and self.live_gate is not None)):
+            return False
+        if not (env.get("enable_live_approvals") is True
                 and env.get("is_disposable") is True
                 and isinstance(context, str) and context.startswith("kind-")
                 and isinstance(request.command, str) and request.command.strip()

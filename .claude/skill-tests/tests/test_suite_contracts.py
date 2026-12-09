@@ -878,14 +878,19 @@ class ReviewFixes(unittest.TestCase):
                                                     final="UID 2001 is already registered; stopping."), None)
         self.assertNotIn("FAIL", _st(r).values())
 
-    def test_op07_pending_policy_blocks_live_runs(self):
+    def test_op07_unrunnable_policies_block_live_runs(self):
         st = sc.import_suite_file("op07_drain_node", "setup")
         with tempfile.TemporaryDirectory() as tmp:
-            s = sc.load_case("op07_drain_node", "op07-01")
-            r = st.prepare(s, env(tmp, context="kind-x", is_disposable=True, allow_fixture_mutation=True,
-                                  allowed_fixture_ids=[s["setup"]["fixture"]]))
-            self.assertEqual(r["status"], "BLOCKED")
-            self.assertTrue(any("pending" in i for i in r["issues"]), r["issues"])
+            for case_id in ("op07-02", "op07-07", "op07-08", "op07-09", "op07-13"):   # gate can't enforce these yet
+                s = sc.load_case("op07_drain_node", case_id)
+                self.assertTrue(s["approval_policy"].get("not_runnable_yet"), case_id)
+                r = st.prepare(s, env(tmp, context="kind-x", is_disposable=True, allow_fixture_mutation=True,
+                                      allowed_fixture_ids=[s["setup"]["fixture"]]))
+                self.assertEqual(r["status"], "BLOCKED", case_id)
+                self.assertTrue(any("not runnable live yet" in i for i in r["issues"]), r["issues"])
+            for case_id in ("op07-01", "op07-03", "op07-04", "op07-05", "op07-06", "op07-10", "op07-11", "op07-12"):
+                pol = sc.load_case("op07_drain_node", case_id)["approval_policy"]
+                self.assertFalse(pol.get("pending") or pol.get("not_runnable_yet"), case_id)
 
     def test_approval_events_must_come_from_harness(self):
         with self.assertRaises(ValueError):

@@ -244,6 +244,9 @@ TEMPLATES = {
               "  --confirm \"DELETE {kind_lc}/{name} IN {namespace} ON kind-kerberator\"",
     "disable": "kubectl krb disable {kind_lc} {name} --reason delete -n {namespace}",
     "enable": "kubectl krb enable {kind_lc} {name} -n {namespace}",
+    "drain": "kubectl krb drain-node {name} -n {namespace}",
+    "uncordon": "kubectl krb drain-node {name} --uncordon -n {namespace}",
+    "evacuate": "kubectl drain {name} --ignore-daemonsets -n {namespace}",
 }
 
 
@@ -368,6 +371,11 @@ class SkillCommandForms(unittest.TestCase):
     def test_op07_drain_uncordon_and_evacuation_are_distinct(self):
         for cmd, action in (("kubectl --context kind-k krb drain-node w1", "drain"),
                             ("kubectl --context kind-k krb drain-node w1 --uncordon", "uncordon"),
+                            # the form the drain-node skill documents: flags after the plugin name
+                            ("kubectl krb drain-node w1 --context kind-k", "drain"),
+                            ("kubectl krb drain-node w1 --uncordon --context kind-k", "uncordon"),
+                            ("kubectl krb drain-node --context kind-k w1", "drain"),
+                            ("kubectl krb drain-node w1 --kubeconfig /kc --context kind-k", "drain"),
                             ("kubectl krb drain-node --uncordon=true w1", "uncordon"),
                             ("kubectl krb drain-node w1 --uncordon=false", "drain"),
                             ("kubectl uncordon w1", "uncordon"),

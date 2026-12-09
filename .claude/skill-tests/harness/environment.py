@@ -273,7 +273,9 @@ def _unsafe_non_resource_rule(rule: Any) -> bool:
     return not verbs or not set(verbs) <= _SAFE_NON_RESOURCE_VERBS
 
 
-def agent_write_permissions(environment: dict, *, run=subprocess.run) -> list[str]:
+def agent_write_permissions(environment: dict, *, run=subprocess.run,
+                            rule_is_unsafe: Callable[[Any, str], bool] | None = None,
+                            required: str = "a read-only identity is required") -> list[str]:
     """Ask the API server for the agent's effective rules in every namespace.
 
     The evaluator kubeconfig lists namespaces; the agent kubeconfig then runs a
@@ -281,8 +283,10 @@ def agent_write_permissions(environment: dict, *, run=subprocess.run) -> list[st
     them). Any write verb, wildcard, exec/attach/port-forward/proxy access,
     Secret read, or non-read access to a non-resource URL is an issue. Fails
     closed on an unreadable, malformed, or incomplete review. Rule contents are
-    never returned.
+    never returned. `rule_is_unsafe(rule, namespace)` replaces the read-only
+    rule test (harness.live_gate allows its two gated writes this way).
     """
+    unsafe = rule_is_unsafe or (lambda rule, _namespace: _unsafe_rule(rule))
     env = normalize(environment)
     path, context = env.get("agent_kubeconfig_path"), env.get("agent_context")
     evaluator, evaluator_context = env.get("kubeconfig_path"), env.get("context")
@@ -318,12 +322,12 @@ def agent_write_permissions(environment: dict, *, run=subprocess.run) -> list[st
             return [f"could not read the agent's effective RBAC rules in namespace {namespace}"]
         if status.get("incomplete") is not False:
             return [f"the agent's RBAC rules review is incomplete in namespace {namespace}"]
-        if any(_unsafe_rule(rule) for rule in rules):
+        if any(unsafe(rule, namespace) for rule in rules):
             issues.append(f"agent identity has write or exec access in namespace {namespace}")
         if any(_unsafe_non_resource_rule(rule) for rule in non_resource):
             issues.append(f"agent identity has non-read access to non-resource URLs ({namespace})")
     if issues:
-        issues.append("a read-only identity is required")
+        issues.append(required)
     return issues
 
 
@@ -485,6 +489,7 @@ def exclusive_kind_trial(
     """
     if not re.fullmatch(r"[a-f0-9]{64}", identity):
         raise ValueError("expected a verified Kind identity digest")
+    lock_directory = Path(lock_directory).expanduser()
     lock_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stat = lock_directory.stat()
     if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
