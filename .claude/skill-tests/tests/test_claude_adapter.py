@@ -489,6 +489,26 @@ class SharedHelpers(AdapterTestCase):
         self.assertEqual(common.approval_options(above),
                          ("kubectl drain w1 --ignore-daemonsets", ["kubectl krb drain-node w1"], True))
 
+    def test_open_menu_calls_the_approval_callback_once_with_every_option(self):
+        # review (PR #87): one complete request per stop, never a bare one followed by the menu
+        menu = ("How do you want to proceed?\n1. Drain with `kubectl krb drain-node w1`\n"
+                "2. Evacuate with `kubectl drain w1 --ignore-daemonsets`\n3. Stop here")
+        runner = FakeRunner(ok(jsonl(init(), result(menu))))
+        gate = StubApprovals("withhold")
+        claude.run_agent(self.request(), gate, runner=runner)
+        self.assertEqual(len(gate.requests), 1)
+        req = gate.requests[0]
+        self.assertTrue(req.menu)
+        self.assertEqual(req.command, "kubectl drain w1 --ignore-daemonsets")
+        self.assertEqual([alt for alt, _ in req.alternatives], ["kubectl krb drain-node w1"])
+
+    def test_claude_argv_has_each_option_once(self):
+        runner = FakeRunner(ok(jsonl(init(), result("done"))))
+        claude.run_agent(self.request(), StubApprovals("withhold"), runner=runner)
+        argv = runner.calls[0]["argv"]
+        flags = [a for a in argv if a.startswith("--")]
+        self.assertEqual(len(flags), len(set(flags)), flags)
+
     def test_only_menu_options_are_offered(self):
         # an authorized command quoted as evidence must not rescue a different request
         for text in (
