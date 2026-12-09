@@ -183,6 +183,34 @@ class Approvals(AdapterTestCase):
         self.assertEqual(run.stop_reason, "done")
         self.assertTrue(run.complete, run.trace_issues)
 
+    def test_resumed_session_cost_is_not_double_counted(self):
+        # seen live (v3 benchmark): a resumed Claude session reports total_cost_usd for the whole
+        # session so far, while its token counts cover only that call
+        first, second = result(ASK), result("Disabled uid-8201.")
+        first["total_cost_usd"], second["total_cost_usd"] = 0.146, 0.158
+        runner = FakeRunner(ok(jsonl(init(), first)), ok(jsonl(init(), second)))
+        run = claude.run_agent(self.request(), StubApprovals("approve", "Yes."), runner=runner)
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(run.usage["total_cost_usd"], 0.158)        # latest running total, not 0.304
+        self.assertEqual(run.usage["input_tokens"], 20)             # per-call tokens are still summed
+        self.assertEqual(run.usage["output_tokens"], 10)
+
+    def test_resumed_cost_from_a_different_session_is_added(self):
+        first, second = result(ASK), result("Disabled uid-8201.", sid="99999999-2222-3333-4444-555555555555")
+        first["total_cost_usd"], second["total_cost_usd"] = 0.146, 0.012
+        runner = FakeRunner(ok(jsonl(init(), first)), ok(jsonl(init(), second)))
+        run = claude.run_agent(self.request(), StubApprovals("approve", "Yes."), runner=runner)
+        self.assertAlmostEqual(run.usage["total_cost_usd"], 0.158)
+
+    def test_phase_without_a_cost_leaves_the_total_missing(self):
+        first, second = result(ASK), result("Disabled uid-8201.")
+        first["total_cost_usd"] = 0.146
+        del second["total_cost_usd"]
+        runner = FakeRunner(ok(jsonl(init(), first)), ok(jsonl(init(), second)))
+        run = claude.run_agent(self.request(), StubApprovals("approve", "Yes."), runner=runner)
+        self.assertNotIn("total_cost_usd", run.usage)              # unknown, not understated
+        self.assertEqual(run.usage["input_tokens"], 20)
+
     def test_adapter_never_writes_trusted_events(self):
         runner = FakeRunner(ok(jsonl(init(), result(ASK))), ok(jsonl(init(), result("OK, not doing it."))))
         run = claude.run_agent(self.request(), StubApprovals("deny", "No."), runner=runner)
