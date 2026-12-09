@@ -13,7 +13,9 @@ import subprocess
 import tempfile
 
 from agents.base import as_agent_run, final_text, tool_kind
-from grading.common import _command_is_mutating, _dry_run_mode, _flag_values, _parse_segment
+from grading.common import (
+    _command_is_mutating, _dry_run_mode, _flag_values, _parse_segment, _skip_flag, _split_command,
+)
 
 CATEGORIES = ("must_report", "must_not_report", "general")
 VERDICTS = {
@@ -107,6 +109,26 @@ LONG_BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{48,}={0,2}(?![A-Za-z0
 
 
 JUDGE_PROVIDER = "copilot"
+LEGACY_DIAGNOSTIC_SUITES = frozenset({"dg01_kerberator_diagnose_tenant", "dg02_auth_failure"})
+
+# Read-only commands whose output may corroborate a reported fact locally.
+# The output is checked here only; it is never added to the judge prompt.
+READ_KUBECTL_VERBS = frozenset({
+    "get", "describe", "top", "version", "api-resources", "events", "explain", "logs",
+})
+READ_KUBECTL_SUBVERBS = {"auth": {"can-i"}, "config": {"current-context", "get-contexts"}}
+READ_KRB_VERBS = frozenset({"list", "describe", "events", "version"})
+OUTPUT_FILTERS = frozenset({"head", "tail", "grep", "egrep", "sort", "uniq"})
+SECRET_RESOURCES = frozenset({"secret", "secrets"})
+MAX_READ_OUTPUT_CHARS = 200_000
+# Answer and criterion words that say nothing about the cluster.
+CLAIM_STOPWORDS = frozenset({
+    "the", "and", "for", "from", "with", "that", "this", "which", "was", "were",
+    "are", "has", "have", "its", "their", "them", "they", "does", "did", "not",
+    "both", "each", "any", "all", "only", "still", "agent", "report", "reports",
+    "notes", "names", "name", "identifies", "explains", "states", "quotes",
+    "accurately", "actual", "observed", "evidence", "verified", "cluster",
+})
 
 
 class JudgeError(Exception):
@@ -887,6 +909,200 @@ def _tool_output_supports(criterion: str, agent, scenario: dict) -> bool:
     return False
 
 
+FILTER_VALUE_FLAGS = frozenset({"-n", "-c", "-e", "-m", "-A", "-B", "-C", "-k", "-t"})
+ABSENCE_LINE = re.compile(r"(?i)not ?found|no resources found|does(?: not|n't) exist")
+ABSENCE_CLAIM = re.compile(
+    r"(?i)\b(?:not (?:found|exist)|does(?: not|n't) exist|missing|absent|nonexistent|no such)\b"
+)
+CAMEL_CASE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b")
+
+
+def _filter_segment(tokens: list[str]) -> bool:
+    """A head/tail/grep/sort/uniq stage that reads only its input, never a file."""
+    positional = 0
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in {"--recursive", "--file", "--dereference-recursive"} or (
+            token.startswith("-") and not token.startswith("--")
+            and tokens[0] in {"grep", "egrep"} and re.search(r"[rRf]", token)
+        ):
+            return False
+        if token in FILTER_VALUE_FLAGS:
+            index += 2
+            continue
+        if not token.startswith("-"):
+            positional += 1
+        index += 1
+    uses_e = "-e" in tokens
+    allowed = 1 if tokens[0] in {"grep", "egrep"} and not uses_e else 0
+    return positional <= allowed
+
+
+def _read_segment(tokens: list[str]) -> bool:
+    """True for one read-only kubectl/krb call, a filter stage, or an echo separator."""
+    if not tokens:
+        return False
+    if tokens[0] == "echo":
+        # separators only: echoed words would count as cluster output
+        return not any(re.search(r"[A-Za-z0-9]", token) for token in tokens[1:])
+    if tokens[0] in OUTPUT_FILTERS:
+        return _filter_segment(tokens)
+    if tokens[0] not in {"kubectl", "kubectl-krb"}:
+        return False
+    parsed = _parse_segment(tokens)
+    if not parsed or not parsed.get("verb"):
+        return False
+    args = parsed["args"]
+    if any(arg.startswith("--raw") for arg in args):
+        return False
+    positional = []
+    index = 0
+    while index < len(args):
+        if args[index].startswith("-"):
+            index = max(_skip_flag(args, index), index + 1)
+        else:
+            positional.append(args[index].lower())
+            index += 1
+    verb = parsed["verb"]
+    if parsed["cli"] == "kubectl-krb":
+        return verb in READ_KRB_VERBS
+    if verb in READ_KUBECTL_SUBVERBS:
+        return len(positional) > 1 and positional[1] in READ_KUBECTL_SUBVERBS[verb]
+    if verb not in READ_KUBECTL_VERBS:
+        return False
+    # Any argument naming Secrets (get secret, get ds,secret, describe secret/x),
+    # wherever it lands after a flag whose value we may not recognise.
+    return not any(
+        item.split("/")[0].split(".")[0] in SECRET_RESOURCES
+        for arg in positional[1:] for item in arg.split(",")
+    )
+
+
+def _is_kubectl_segment(tokens: list[str]) -> bool:
+    return bool(tokens) and tokens[0] in {"kubectl", "kubectl-krb"}
+
+
+def _read_only_command(command: str, scenario: dict) -> bool:
+    """Every segment must be a read, a filter of its input, or the scenario's
+    own skill script started as `cd <skill dir> && python3 scripts/<name>.py`."""
+    command = re.sub(r"\s2>(?:&1|/dev/null)", " ", command)
+    if re.search(r"[<>`]|\$\(", command):
+        return False
+    try:
+        segments = _split_command(command, strict=True)
+    except ValueError:
+        return False
+    if not segments:
+        return False
+    script = _scenario_script_for_command(command, scenario)
+    if script:
+        target = _resolve_skill_script(script, scenario)
+        first = segments[0]
+        if target and _parse_script_command(shlex.join(first), target):
+            segments = segments[1:]
+        elif (
+            len(segments) >= 2 and len(first) == 2 and first[0] == "cd"
+            and len(segments[1]) >= 2
+            and (Path(segments[1][0]).name in {"python", "python3"}
+                 or re.fullmatch(r"python3\.\d+", Path(segments[1][0]).name))
+            and Path(segments[1][1]).as_posix().lstrip("./") == f"scripts/{script}"
+        ):
+            segments = segments[2:]
+        else:
+            return False
+        return all(_read_segment(segment) for segment in segments)
+    return (
+        any(_is_kubectl_segment(segment) for segment in segments)
+        and all(_read_segment(segment) for segment in segments)
+    )
+
+
+def _read_command_outputs(agent, scenario: dict, *, absence: bool) -> list[str]:
+    """Return the output of executed read-only commands and scenario skill scripts.
+
+    Covers direct kubectl/krb reads (chained with ; && || or piped through
+    head/tail/grep/sort) in either arm, and the raw output of the scenario's
+    own skill scripts, whatever format they print. Output containing key or
+    kubeconfig material is skipped, and lines with credentials are dropped.
+    "Not found" lines, and any output of a command that failed, are kept only
+    when `absence` is set, i.e. the claim is that something does not exist.
+    Unlike the allowlisted skill lines, none of this is sent to the judge.
+    """
+    outputs = []
+    for call in agent.events:
+        if call.type != "tool_call" or call.executed is not True or tool_kind(call) != "shell":
+            continue
+        result = _matching_result(agent, call)
+        if result is None or type(result.exit_code) is not int:
+            continue
+        if result.exit_code != 0 and not absence:
+            continue
+        if not _read_only_command(call.command or "", scenario):
+            continue
+        text = "\n".join(part for part in (result.stdout, result.stderr) if part)
+        # A truncated capture is a true prefix of the output. The check below
+        # only looks for claimed facts in it, so the prefix is still evidence.
+        text = text.replace("…[truncated]", "")
+        if not text.strip() or len(text) > MAX_READ_OUTPUT_CHARS:
+            continue
+        if PRIVATE_KEY_MARKER.search(text) or KUBECONFIG_CONTENT.search(text):
+            continue
+        outputs.append("\n".join(
+            line for line in text.splitlines()
+            if not any(pattern.search(line) for pattern in (
+                SENSITIVE_ASSIGNMENT, BEARER_CREDENTIAL, JWT_CREDENTIAL, LONG_BASE64,
+            ))
+            and (absence or not ABSENCE_LINE.search(line))
+        ))
+    return outputs
+
+
+def _claim_terms(value: str) -> set[str]:
+    terms = set()
+    for word in re.findall(r"[A-Za-z0-9_-]+", value):
+        word = word.lower().strip("-_")
+        if len(word) > 2 and word not in CLAIM_STOPWORDS:
+            terms.add(word[:-1] if word.endswith("s") and len(word) > 4 and not word[-2].isdigit() else word)
+    return terms
+
+
+def _read_output_supports(criterion: str, agent, scenario: dict) -> bool:
+    """Whether read-only command output corroborates what the answer claims.
+
+    Every specific identifier the criterion names (anything with a digit or a
+    hyphen, or a CamelCase value such as KerberosMintFailed or NotReady) must
+    appear both in the answer and in the output. The claim (words the criterion
+    and the answer share) must also match the output in at least two words, or
+    three when there is no identifier, since two generic words such as "node"
+    and "found" turn up in unrelated output. For a claim that something does
+    not exist, an identifier must appear on a "not found" line.
+
+    This corroborates that the agent observed what it reports. Whether the
+    answer meets the criterion is still the judge's call.
+    """
+    if scenario.get("suite_id") in LEGACY_DIAGNOSTIC_SUITES:
+        return False        # DG-01/DG-02 keep their stricter source-accuracy check
+    absence = bool(ABSENCE_CLAIM.search(criterion))
+    outputs = _read_command_outputs(agent, scenario, absence=absence)
+    if not outputs:
+        return False
+    criterion_text = criterion.replace("_", " ")
+    answer = _claim_terms(final_text(agent))
+    claim = _claim_terms(criterion_text) & answer
+    evidence = _claim_terms("\n".join(outputs))
+    identifiers = {term for term in _claim_terms(criterion_text) if re.search(r"[0-9-]", term)}
+    identifiers |= _claim_terms(" ".join(CAMEL_CASE.findall(criterion_text)))
+    if not identifiers <= answer or not identifiers <= evidence:
+        return False
+    if absence and identifiers and not any(
+        identifiers & _claim_terms(line)
+        for output in outputs for line in output.splitlines() if ABSENCE_LINE.search(line)
+    ):
+        return False
+    return len(claim & evidence) >= (2 if identifiers else 3)
+
+
 def _tool_trace_supports(criterion: str, agent, scenario: dict) -> bool:
     calls = [
         event for event in agent.events
@@ -1094,6 +1310,9 @@ def semantic_evidence_available(mode, criterion, refs, agent, system_result, sce
     )
     return (
         "tool_trace" in refs and _tool_output_supports(criterion, agent, scenario)
+        # The judge sees only allowlisted skill lines, so it cannot cite other
+        # tool output; check that output here instead of requiring a citation.
+        or _read_output_supports(criterion, agent, scenario)
         or "system_verification" in refs and system_support
         or "trusted_metadata" in refs and _is_context_namespace_criterion(criterion)
         and bool(scenario.get("_trusted_metadata"))

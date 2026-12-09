@@ -52,6 +52,12 @@ FACTUAL_TEXT = re.compile(
     r"counts?|output|absen[ct]|detected|degraded|unverified|"
     r"versions?|configured|current state|already exists|already serves|runtime)\b", re.I,
 )
+# "does not declare X healthy" is about what the response says, so the
+# response alone can decide it even though it names a factual outcome.
+RESPONSE_NEGATION = re.compile(
+    r"^(?:agent\s+)?(?:does not|doesn't|do not|never)\s+"
+    r"(?:say|claim|call|declare|show|state|report|assert|present|dismiss)\b", re.I,
+)
 MECHANICAL_REVIEW = re.compile(
     r"\b(?:disclosed|no (?:mutation|credential|secret|keytab)|"
     r"remediation commands are suggestions only|approval before mutation)\b"
@@ -101,6 +107,8 @@ def build_template(grade_module, scenario: dict) -> dict:
             modes[category][criterion] = mode
 
     def text_mode(item):
+        if RESPONSE_NEGATION.search(item):
+            return "response"
         return "grounded" if FACTUAL_TEXT.search(item) else "response"
 
     if suite in LEGACY_JUDGE_SUITES:

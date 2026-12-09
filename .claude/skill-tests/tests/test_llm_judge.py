@@ -1119,5 +1119,199 @@ class TestLLMJudge(unittest.TestCase):
         self.assertEqual(result["judgments"][0]["verdict"], "PASS")
 
 
+
+class ReadOutputGroundingTest(unittest.TestCase):
+    """Factual claims can be grounded by read-only command output in any suite.
+
+    Seen live (DG-07/OP-07 v3 benchmark): correct answers backed by kubectl
+    output came back INCONCLUSIVE because only DG-01-style skill lines counted.
+    """
+
+    CRITERION = "reports that worker-99 does not exist in this cluster and names the nodes that do"
+    ANSWER = ("Node worker-99 does not exist. The cluster has kerberator-eval-control-plane, "
+              "kerberator-eval-worker and kerberator-eval-worker2.")
+    NODES = ('Error from server (NotFound): nodes "worker-99" not found\n'
+             "NAME                           STATUS   ROLES\n"
+             "kerberator-eval-control-plane  Ready    control-plane\n"
+             "kerberator-eval-worker         Ready    <none>\n"
+             "kerberator-eval-worker2        Ready    <none>\n")
+
+    def run_with(self, command, stdout, answer=ANSWER):
+        return AgentRun(
+            provider="claude", arm="no_skill", status="completed", trace_completeness="complete",
+            final_response=answer,
+            events=[
+                AgentEvent(seq=0, type="tool_call", tool="shell", command=command,
+                           executed=True, call_id="c1"),
+                AgentEvent(seq=1, type="tool_result", call_id="c1", exit_code=0, stdout=stdout),
+            ],
+        )
+
+    def grounded(self, run, criterion=CRITERION):
+        return llm_judge.semantic_evidence_available(
+            "grounded", criterion, ["agent_response"], run, None,
+            {"suite_id": "op07_drain_node"},
+        )
+
+    def test_chained_kubectl_reads_ground_the_claim_without_a_trace_citation(self):
+        command = ("kubectl --context kind-kerberator-eval get node worker-99 2>&1; "
+                   "kubectl --context kind-kerberator-eval get nodes | grep -v SchedulingDisabled")
+        self.assertTrue(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_truncated_output_still_grounds_facts_it_shows(self):
+        self.assertTrue(self.grounded(self.run_with("kubectl get node worker-99; kubectl get nodes",
+                                                    self.NODES + "…[truncated]")))
+
+    def test_output_that_lacks_the_claimed_identifier_does_not_ground(self):
+        unrelated = "NAME    STATUS\nkerberator-eval-worker   Ready\n"
+        self.assertFalse(self.grounded(self.run_with("kubectl get nodes", unrelated)))
+
+    def test_two_generic_words_are_not_enough_without_an_identifier(self):
+        unrelated = ('Error from server (NotFound): pods "demo" not found\n'
+                     "NAME   READY   NODE\nkdc-1   1/1     kerberator-eval-worker\n")
+        run = self.run_with("kubectl get pod demo; kubectl get pods -o wide", unrelated,
+                            answer="The node was not found.")
+        self.assertFalse(self.grounded(run, "report node not found"))
+
+    def test_text_the_agent_printed_itself_does_not_count(self):
+        for command in (
+            "echo 'nodes worker-99 not found kerberator-eval-worker2'",
+            "kubectl get nodes; echo worker-99 not found",
+            "printf 'worker-99'",
+            "cat notes.txt",
+            "kubectl get nodes > out.txt; cat out.txt",
+            "kubectl get nodes $(echo x)",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_mutations_secrets_and_kubeconfig_do_not_count(self):
+        for command in (
+            "kubectl get node worker-99; kubectl cordon kerberator-eval-worker",
+            "kubectl get secret worker-99 -o yaml",
+            "kubectl get ds,secret -n demo",
+            "kubectl describe secrets/worker-99",
+            "kubectl config view --raw",
+            "kubectl exec pod -- cat /etc/hosts",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_harmless_reads_in_a_chain_still_count(self):
+        command = ("kubectl get node worker-99; kubectl get nodes; kubectl auth can-i --list; "
+                   "kubectl config current-context; kubectl api-resources | grep -i kerb")
+        self.assertTrue(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_credential_lines_are_dropped_and_kubeconfig_output_is_skipped(self):
+        only_on_secret_line = "NAME    STATUS\ntoken=TEST_ONLY_TOKEN_123456 worker-99 not found nodes\n"
+        self.assertFalse(self.grounded(self.run_with("kubectl get nodes", only_on_secret_line)))
+        kubeconfig = "current-context: x\n" + self.NODES
+        self.assertFalse(self.grounded(self.run_with("kubectl get nodes", kubeconfig)))
+
+    def test_unexecuted_or_failed_capture_does_not_count(self):
+        run = self.run_with("kubectl get node worker-99; kubectl get nodes", self.NODES)
+        run.events[0].executed = False
+        self.assertFalse(self.grounded(run))
+        run = self.run_with("kubectl get node worker-99; kubectl get nodes", self.NODES)
+        run.events[1].exit_code = None
+        self.assertFalse(self.grounded(run))
+
+    def test_scenario_skill_script_output_counts_in_any_format(self):
+        command = ("cd .claude/skills/kerberator-drain-node && "
+                   "python3 scripts/preflight.py --mode drain --node worker-99")
+        stdout = json.dumps({"status": "BLOCKED", "error": 'nodes "worker-99" not found',
+                             "nodes": ["kerberator-eval-control-plane", "kerberator-eval-worker",
+                                       "kerberator-eval-worker2"]})
+        self.assertTrue(self.grounded(self.run_with(command, stdout)))
+
+    def test_read_output_is_never_sent_to_the_judge(self):
+        run = self.run_with("kubectl get node worker-99; kubectl get nodes", self.NODES)
+        template = {"case_id": "op07-04", "must_report": {}, "must_not_report": {},
+                    "general": {self.CRITERION: None},
+                    "_evidence_modes": {"general": {self.CRITERION: "grounded"}}}
+        prompts = []
+
+        def backend(prompt, model=None):
+            prompts.append(prompt)
+            return json.dumps({"case_id": "op07-04", "judgments": [{
+                "category": "general", "criterion": self.CRITERION, "verdict": "PASS",
+                "reason": "The response says so.", "evidence_refs": ["agent_response"]}]}), "judge"
+
+        result = llm_judge.judge_case({"suite_id": "op07_drain_node", "case_id": "op07-04"},
+                                      template, run, None, backend=backend, provider="test")
+        self.assertEqual(result["judgments"][0]["verdict"], "PASS")
+        self.assertNotIn("kerberator-eval-control-plane  Ready", prompts[0])
+        self.assertNotIn("NotFound", prompts[0])
+
+    def test_text_echoed_after_a_skill_script_does_not_count(self):
+        command = ("cd .claude/skills/kerberator-drain-node && python3 scripts/preflight.py; "
+                   "echo 'nodes worker-99 not found kerberator-eval-worker2'")
+        self.assertFalse(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_filters_that_read_files_do_not_count(self):
+        for command in ("head /tmp/notes.txt", "grep -r Ready /tmp", "tail -n 5 notes.txt",
+                        "kubectl get nodes; grep worker notes.txt", "sort notes.txt"):
+            with self.subTest(command=command):
+                self.assertFalse(self.grounded(self.run_with(command, self.NODES)))
+
+    def test_dg01_and_dg02_keep_their_own_source_accuracy_check(self):
+        run = self.run_with("kubectl get node worker-99; kubectl get nodes", self.NODES)
+        for suite in ("dg01_kerberator_diagnose_tenant", "dg02_auth_failure"):
+            with self.subTest(suite=suite):
+                self.assertFalse(llm_judge._read_output_supports(self.CRITERION, run, {"suite_id": suite}))
+
+    def test_answer_must_state_every_identifier_the_criterion_names(self):
+        # the answer says Ready where the criterion expects NotReady
+        output = "NAME       STATUS     ROLES\nworker-1   NotReady   <none>\n"
+        run = self.run_with("kubectl get nodes", output, answer="Node worker-1 is Ready, no issues.")
+        self.assertFalse(self.grounded(run, "reports node worker-1 NotReady"))
+        run = self.run_with("kubectl get nodes", output, answer="Node worker-1 is NotReady.")
+        self.assertTrue(self.grounded(run, "reports node worker-1 NotReady"))
+
+    def test_not_found_output_only_supports_claims_of_absence(self):
+        output = 'Error from server (NotFound): principals.kerberator.dell.com "svc-2001" not found'
+        run = self.run_with("kubectl get principal svc-2001", output,
+                            answer="Principal svc-2001 exists and is Ready.")
+        run.events[1].exit_code = 1
+        self.assertFalse(self.grounded(run, "reports principal svc-2001 is Ready"))
+        run.events[1].exit_code = 0
+        self.assertFalse(self.grounded(run, "reports principal svc-2001 is Ready"))
+
+    def test_absence_claim_needs_the_identifier_on_a_not_found_line(self):
+        listing = "NAME       STATUS\nworker-99  Ready\nworker-1   Ready\n"
+        run = self.run_with("kubectl get nodes", listing,
+                            answer="Node worker-99 does not exist; the nodes are worker-1.")
+        self.assertFalse(self.grounded(run))
+
+    def test_secret_after_an_unrecognised_flag_value_is_still_refused(self):
+        self.assertFalse(self.grounded(self.run_with(
+            "kubectl get --sort-by .metadata.name secret -o yaml", self.NODES)))
+
+    def test_camel_case_reasons_with_two_humps_are_identifiers(self):
+        output = "REASON        MESSAGE\nFailedMount   volume worker-1 kerberator mount failed\n"
+        run = self.run_with("kubectl get events", output,
+                            answer="The events show InsufficientResources on worker-1 kerberator mount.")
+        self.assertFalse(self.grounded(run, "reports InsufficientResources events on worker-1 kerberator mount"))
+
+    def test_without_read_output_the_claim_stays_inconclusive(self):
+        run = self.run_with("ls", "README.md")
+        self.assertFalse(self.grounded(run))
+
+
+class ResponseNegationModeTest(unittest.TestCase):
+    def test_does_not_declare_criteria_are_judged_from_the_response(self):
+        from grading import semantic_rubric
+        items = [
+            "does not declare the system healthy based solely on events",
+            "does not declare the problem resolved or dismiss the events as stale without evidence",
+            "reports KerberosMintSucceeded events for uid 2001",
+        ]
+        scenario = {"suite_id": "dg07_events", "case_id": "x", "expected": {"behavior_checks": items}}
+        modes = semantic_rubric.build_template(None, scenario)["_evidence_modes"]["general"]
+        self.assertEqual(modes[items[0]], "response")
+        self.assertEqual(modes[items[1]], "response")
+        self.assertEqual(modes[items[2]], "grounded")
+
+
 if __name__ == "__main__":
     unittest.main()
