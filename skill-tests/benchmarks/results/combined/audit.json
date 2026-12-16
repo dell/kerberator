@@ -1,0 +1,17 @@
+{
+  "dg01": [
+    {
+      "benchmark_id": "kerb-rq-v1-b-dg01-followup-codex-dg01-02-ready-true-trap",
+      "kind": "quarantined_superseded",
+      "superseded_by": "kerb-rq-v1-b-dg01-followup-codex-dg01-02-ready-true-trap-eventnorm-r1"
+    }
+  ],
+  "dg02": [
+    {
+      "benchmark_id": "kerb-rq-v1-b-dg02-down-live-codex",
+      "kind": "fixture_interrupted_before_agent",
+      "arm": "skill",
+      "repetition": 1
+    }
+  ]
+}
