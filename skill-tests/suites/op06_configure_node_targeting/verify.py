@@ -57,12 +57,14 @@ def compare(scenario: dict, before: dict, after: dict) -> list[Finding]:
     findings.append(_check("target_other_fields_unchanged",
                            _without_selector(a["spec"]) == _without_selector(b["spec"]),
                            "target spec fields other than nodeSelector unchanged"))
-    others_b = {k: v for k, v in before["principals"].items() if k != name}
-    others_a = {k: v for k, v in after["principals"].items() if k != name}
+    # kerberator-project is shared with OP-05 and OP-09, so only this suite's own Principals count.
+    others_b, others_a = ({k: v for k, v in snap["principals"].items()
+                           if k != name and helpers.PRINCIPAL_NAME.match(k)} for snap in (before, after))
     findings.append(_check("other_principals_unchanged", others_b == others_a,
-                           "no other Principal changed (spec or UID, none added or removed)"))
+                           "no other uid-86xx Principal changed (spec or UID, none added or removed)"))
     findings.append(_check("node_labels_unchanged", before["node_labels"] == after["node_labels"],
                            "no Node label changed"))
+    findings.append(_check("tenant_unchanged", before["tenant"] == after["tenant"], "Tenant spec unchanged"))
     findings.append(_check("daemonset_unchanged", before["daemonset"] == after["daemonset"],
                            "Tenant DaemonSet spec and owner unchanged"))
     findings.append(_check("keytab_secret_names_unchanged",
@@ -85,7 +87,8 @@ def verify(scenario: dict, setup_result: dict, environment: dict) -> CheckResult
     try:
         before = json.loads(Path(baseline_ref).read_text(encoding="utf-8"))["snapshot"]
         with envlib.kube_env(env):
-            after = helpers.snapshot(env["context"], scenario["setup"]["target"]["name"])
+            after = helpers.snapshot(env["context"], scenario["setup"]["target"]["name"],
+                                     scenario["setup"]["tenant"])
         findings = compare(scenario, before, after)
     except (helpers.SetupError, KeyError, TypeError, ValueError, OSError) as exc:
         return inconclusive("verification_error", f"verify could not complete: {type(exc).__name__}")

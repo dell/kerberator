@@ -48,7 +48,7 @@ SETUP_KIND = {
     "op03_register_principal": "synthetic",
     "op04_rotate_keytab": "admin-preflight",
     "op05_enable_disable": "optional-mutation",
-    "op06_configure_node_targeting": "read-only",
+    "op06_configure_node_targeting": "optional-mutation",
     "op07_drain_node": "mandatory-mutation",
     "op08_validate_config": "local-files",
     "op09_update_tenant_principal": "optional-mutation",
@@ -60,7 +60,8 @@ GATED = tuple(s for s, k in SETUP_KIND.items() if k.endswith("mutation"))
 FIXED_CONTEXT = {"op01_inspect", "op07_drain_node"}
 KIND_ONLY = {
     "dg02_auth_failure", "dg07_events", "op01_inspect",
-    "op02_create_tenant", "op07_drain_node", "op10_remove_principal_or_tenant",
+    "op02_create_tenant", "op06_configure_node_targeting", "op07_drain_node",
+    "op10_remove_principal_or_tenant",
 }
 MANIFEST_SUITES = {"op05_enable_disable", "op09_update_tenant_principal"}
 REPLAY_SUITES = (
@@ -79,11 +80,11 @@ FIXTURE_TABLE = {
 }
 PRECONDITION_SUITES = {
     *REPLAY_SUITES, "op01_inspect", "op02_create_tenant",
-    "op05_enable_disable", "op07_drain_node", "op09_update_tenant_principal",
+    "op05_enable_disable", "op06_configure_node_targeting", "op07_drain_node", "op09_update_tenant_principal",
     "op10_remove_principal_or_tenant", "op11_install_upgrade",
 }
 TARGET_SUITES = {
-    "op04_rotate_keytab", "op05_enable_disable", "op09_update_tenant_principal",
+    "op04_rotate_keytab", "op05_enable_disable", "op06_configure_node_targeting", "op09_update_tenant_principal",
     "op10_remove_principal_or_tenant", "op11_install_upgrade",
 }
 CONTEXT = "kind-fixture-readiness"

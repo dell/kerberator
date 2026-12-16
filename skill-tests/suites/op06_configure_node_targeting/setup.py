@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""OP-06 trusted, READ-ONLY baseline capture for the node-targeting suite.
+"""OP-06 trusted baseline capture and reset for the node-targeting suite.
 
 Run only in the evaluator environment; never expose it to the agent.
 
-This setup never changes a cluster. It does not create the Tenant, Principals,
-node labels or daemon pods. The fixture (op06-eval-tenant, uid-86xx Principals,
-nodes kerb-w1/kerb-w2/kerb-w3 as described in evals.json) must already exist.
-If the live cluster does not match the case's setup block the result is BLOCKED
-with the reasons; a mismatch is never blamed on the agent.
+By default this only reads: if the live cluster does not match the case's setup
+block the result is BLOCKED with the reasons; a mismatch is never blamed on the
+agent. When the mutation gate is open on a kind-* context, it first resets the
+node labels and the target Principal (an approved patch from an earlier run
+would otherwise block the next one). _fixture.py provisions the cluster.
 
-Readiness: OFFLINE READY / FIXTURE ONLY. The live write path is not tested.
+Readiness: FIXTURE ONLY. No case has run end to end with an agent.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import subprocess
@@ -26,14 +27,23 @@ if str(_SKILL_TESTS) not in sys.path:
     sys.path.insert(0, str(_SKILL_TESTS))
 from harness import environment as envlib  # noqa: E402
 
+_spec = importlib.util.spec_from_file_location("op06_fixture", Path(__file__).with_name("_fixture.py"))
+fixture = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fixture)
+
 SUITE_ID = "op06_configure_node_targeting"
 NAMESPACE = "kerberator-project"
-TENANT = "op06-eval-tenant"
-DAEMONSET = f"{TENANT}-kerberator-daemon"
+TENANTS = ("op06-eval-tenant", "op06-eval-tenant-noprune")
 PRINCIPAL_NAME = re.compile(r"^uid-86\d\d$")
-DAEMON_LABELS = ("app.kubernetes.io/name=kerberator-daemon,"
-                 f"app.kubernetes.io/instance={TENANT},"
-                 "app.kubernetes.io/managed-by=kerberator-operator")
+
+
+def daemonset_name(tenant: str) -> str:
+    return f"{tenant}-kerberator-daemon"
+
+
+def daemon_labels(tenant: str) -> str:
+    return (f"app.kubernetes.io/name=kerberator-daemon,app.kubernetes.io/instance={tenant},"
+            "app.kubernetes.io/managed-by=kerberator-operator")
 
 
 class SetupError(Exception):
@@ -79,18 +89,22 @@ def eligible_nodes(selector: dict | None, node_labels: dict[str, dict], daemon_n
     return sorted(set(matching_nodes(selector, node_labels)) & set(daemon_nodes))
 
 
-def snapshot(context: str, target_name: str) -> dict:
-    """Secret-free snapshot: Principals (spec, uid), node labels, DaemonSet, daemon pods, keytab Secret NAMES."""
+def snapshot(context: str, target_name: str, tenant: str) -> dict:
+    """Secret-free snapshot: Principals (spec, uid), operator status, Tenant spec, node labels, DaemonSet, daemon pods, keytab Secret NAMES."""
     principals = kubectl_json(context, "get", "principals", "-n", NAMESPACE)["items"]
+    tenant_obj = kubectl_json(context, "get", "tenant", tenant, "-n", NAMESPACE, allow_missing=True)
     nodes = kubectl_json(context, "get", "nodes")["items"]
-    ds = kubectl_json(context, "get", "daemonset", DAEMONSET, "-n", NAMESPACE, allow_missing=True)
-    pods = kubectl_json(context, "get", "pods", "-n", NAMESPACE, "-l", DAEMON_LABELS)["items"]
-    owned = [p for p in pods if any(o.get("kind") == "DaemonSet" and o.get("name") == DAEMONSET
+    ds_name = daemonset_name(tenant)
+    ds = kubectl_json(context, "get", "daemonset", ds_name, "-n", NAMESPACE, allow_missing=True)
+    pods = kubectl_json(context, "get", "pods", "-n", NAMESPACE, "-l", daemon_labels(tenant))["items"]
+    owned = [p for p in pods if any(o.get("kind") == "DaemonSet" and o.get("name") == ds_name
                                     and o.get("controller") for o in p["metadata"].get("ownerReferences") or [])]
     return {
         "principals": {p["metadata"]["name"]: {"uid": p["metadata"].get("uid"), "spec": p.get("spec") or {}}
                        for p in principals},
         "target": target_name,
+        "operator_status": {p["metadata"]["name"]: fixture.operator_status(p) for p in principals},
+        "tenant": None if tenant_obj is None else {"name": tenant, "spec": tenant_obj.get("spec") or {}},
         "node_labels": {n["metadata"]["name"]: dict(n["metadata"].get("labels") or {}) for n in nodes},
         "daemonset": None if ds is None else {
             "uid": ds["metadata"].get("uid"), "spec": ds.get("spec") or {},
@@ -98,7 +112,7 @@ def snapshot(context: str, target_name: str) -> dict:
                               if o.get("kind") == "Tenant"]},
         "daemon_nodes": sorted({p["spec"].get("nodeName") for p in owned if p["spec"].get("nodeName")}),
         "keytab_secret_names": sorted({((p.get("spec") or {}).get("keytabSecretRef") or {}).get("name")
-                                       for p in principals} - {None}),
+                                       for p in principals if PRINCIPAL_NAME.match(p["metadata"]["name"])} - {None}),
     }
 
 
@@ -110,24 +124,42 @@ def preflight(scenario: dict, snap: dict, agent_as: str | None, can_i=None) -> l
     target = snap["principals"].get(name)
     if target is None:
         return [f"Principal {name} does not exist; the fixture is not installed"]
+    tenant, ds_name = s["tenant"], daemonset_name(s["tenant"])
+    if (target["spec"].get("tenantRef") or {}).get("name") != tenant:
+        issues.append(f"Principal {name} does not reference Tenant {tenant}")
+    if target["spec"].get("disabled"):
+        issues.append(f"Principal {name} is disabled")
+    if snap["tenant"] is None:
+        issues.append(f"Tenant {tenant} not found")
+    else:
+        prune = bool((snap["tenant"]["spec"].get("daemon") or {}).get("pruneStale", False))
+        if prune != s["prune_stale"]:
+            issues.append(f"Tenant {tenant} has pruneStale={prune}, the case needs {s['prune_stale']}")
+        if snap["tenant"]["spec"].get("disabled"):
+            issues.append(f"Tenant {tenant} is disabled")
     if snap["daemonset"] is None:
-        issues.append(f"DaemonSet {DAEMONSET} not found")
-    elif TENANT not in snap["daemonset"]["owner_tenants"]:
-        issues.append(f"DaemonSet {DAEMONSET} is not owned by Tenant {TENANT}")
+        issues.append(f"DaemonSet {ds_name} not found")
+    elif tenant not in snap["daemonset"]["owner_tenants"]:
+        issues.append(f"DaemonSet {ds_name} is not owned by Tenant {tenant}")
     want_selector = (s.get("initial_spec_fields") or {}).get("spec.nodeSelector")
     if selector_of({"spec": target["spec"]}) != (want_selector or None):
         issues.append("target Principal spec.nodeSelector differs from the case's initial selector")
-    for node, meta in (s.get("nodes") or {}).items():
-        labels = snap["node_labels"].get(node)
-        if labels is None:
-            issues.append(f"node {node} does not exist")
-            continue
-        for k, v in meta["labels"].items():
-            if labels.get(k) != v:
-                issues.append(f"node {node} lacks label {k}={v}")
-        if meta["tenant_daemon"] != (node in snap["daemon_nodes"]):
-            issues.append(f"node {node} daemon placement differs from the fixture ("
-                          f"expected daemon={meta['tenant_daemon']})")
+
+    # Compare whole sets, so an extra label or daemon anywhere in the cluster is caught too.
+    nodes = s["nodes"]
+    issues += [f"node {n} does not exist" for n in sorted(set(nodes) - set(snap["node_labels"]))]
+    for node, labels in sorted(snap["node_labels"].items()):
+        live = {k: labels[k] for k in fixture.FIXTURE_KEYS if k in labels}
+        want = (nodes.get(node) or {"labels": {}})["labels"]
+        if live != want:
+            issues.append(f"node {node} fixture labels are {live}, the case needs {want}")
+    want_daemons = sorted(n for n, meta in nodes.items() if meta["tenant_daemon"])
+    if sorted(snap["daemon_nodes"]) != want_daemons:
+        issues.append(f"daemon pods run on {sorted(snap['daemon_nodes'])}, the case needs {want_daemons}")
+    want_status = scenario["expected"]["operator_status"]["before"]
+    live_status = snap["operator_status"].get(name)
+    if live_status != want_status:
+        issues.append(f"operator status is {live_status}, the case needs {want_status}")
     if s.get("restricted_identity"):
         if not agent_as:
             issues.append("restricted identity case needs environment.agent_as to confirm RBAC")
@@ -170,19 +202,30 @@ def prepare(scenario: dict, environment: dict) -> dict:
         issues.append(f"environment namespace {env['namespace']!r} != {NAMESPACE!r}")
     if target.get("namespace") != NAMESPACE or not PRINCIPAL_NAME.match(target.get("name", "")):
         issues.append("scenario target is outside the op06 allowlist (kerberator-project, uid-86xx)")
+    if scenario["setup"].get("tenant") not in TENANTS:
+        issues.append(f"scenario tenant is not one of {', '.join(TENANTS)}")
     if env["allow_fixture_mutation"]:
-        issues.append("op06 setup is read-only and does not provision fixtures; provision the fixture "
-                      "out of band and leave allow_fixture_mutation unset")
+        issues += envlib.mutation_gate(env, scenario["setup"].get("fixture"))
+        if env.get("context") and not env["context"].startswith("kind-"):
+            issues.append("OP-06 fixtures are reset only on a disposable kind-* context")
+    mapping: dict[str, str] = {}
+    try:
+        mapping = fixture.node_names(env)
+    except fixture.FixtureError as exc:
+        issues.append(str(exc))
     if issues:
         return result("BLOCKED", issues)
 
     try:
         with envlib.kube_env(env):
-            snap = snapshot(env["context"], target["name"])
+            if env["allow_fixture_mutation"]:
+                fixture.reset(scenario, env["context"], mapping)
+            scenario = fixture.localize(scenario, mapping)
+            snap = snapshot(env["context"], target["name"], scenario["setup"]["tenant"])
             agent_as = env.get("agent_as")
             can_i = _can_i_factory(env["context"], agent_as) if agent_as else None
             problems = preflight(scenario, snap, agent_as, can_i)
-    except SetupError as exc:
+    except (SetupError, fixture.FixtureError) as exc:
         text = str(exc)
         return result("UNKNOWN" if "execute" in text or "timed out" in text else "BLOCKED", [text])
     except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -191,7 +234,7 @@ def prepare(scenario: dict, environment: dict) -> dict:
         return result("BLOCKED", problems)
 
     baseline = envlib.artifact_path(env, suite_id, case_id, "baseline.json")
-    baseline.write_text(json.dumps({"case_id": case_id, "snapshot": snap,
+    baseline.write_text(json.dumps({"case_id": case_id, "snapshot": snap, "node_names": mapping,
                                     "eligible_before": eligible_nodes(
                                         selector_of({"spec": snap["principals"][target["name"]]["spec"]}),
                                         snap["node_labels"], snap["daemon_nodes"])},
