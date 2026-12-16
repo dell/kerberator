@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Disposable cluster for OP-06: kind create cluster --name kerberator-op06 --config kind-cluster.yaml
+# The three workers stand in for kerb-w1, kerb-w2 and kerb-w3 in evals.json.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker

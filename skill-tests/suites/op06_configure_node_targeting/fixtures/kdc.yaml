@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+# Throwaway KDC for the OP-06 fixture. Same design as examples/quickstart/kdc,
+# with one principal per fixture UID. The database is lost when the pod restarts.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: op06-kdc-config
+data:
+  krb5.conf: |
+    [libdefaults]
+      default_realm = EXAMPLE.COM
+      dns_lookup_kdc = false
+      dns_lookup_realm = false
+    [realms]
+      EXAMPLE.COM = {
+        kdc = op06-kdc.kerberator-project.svc.cluster.local:88
+      }
+  kdc.conf: |
+    [kdcdefaults]
+      kdc_ports = 88
+      kdc_tcp_ports = 88
+    [realms]
+      EXAMPLE.COM = {
+        database_name = /var/lib/kerberator-kdc/principal
+        key_stash_file = /var/lib/kerberator-kdc/stash
+        max_life = 10h 0m 0s
+        max_renewable_life = 7d 0h 0m 0s
+        supported_enctypes = aes256-cts-hmac-sha1-96:normal
+      }
+  bootstrap.sh: |
+    #!/bin/sh
+    set -eu
+    apk add --no-cache krb5-server krb5 >/dev/null
+    export_dir=/var/lib/kerberator-kdc/export
+    mkdir -p "$export_dir" /etc/krb5kdc
+    cp /config/kdc.conf /etc/krb5kdc/kdc.conf
+    cp /config/krb5.conf /etc/krb5.conf
+    if [ ! -f /var/lib/kerberator-kdc/principal ]; then
+      kdb5_util create -s -r EXAMPLE.COM -P "$(head -c 32 /dev/urandom | base64)"
+      for uid in $FIXTURE_UIDS; do
+        kadmin.local -q "addprinc -randkey svc-$uid@EXAMPLE.COM"
+        kadmin.local -q "ktadd -k $export_dir/uid-$uid.keytab svc-$uid@EXAMPLE.COM"
+      done
+      touch "$export_dir/done"
+    fi
+    exec krb5kdc -n
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: op06-kdc
+spec:
+  selector: {app: op06-kdc}
+  ports:
+    - {name: kdc-tcp, port: 88, targetPort: 88, protocol: TCP}
+    - {name: kdc-udp, port: 88, targetPort: 88, protocol: UDP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op06-kdc
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: op06-kdc}
+  template:
+    metadata:
+      labels: {app: op06-kdc}
+    spec:
+      containers:
+        - name: kdc
+          image: alpine:3.20
+          command: [/bin/sh, /config/bootstrap.sh]
+          env:
+            - {name: FIXTURE_UIDS, value: "8601 8602 8603 8604 8605 8606 8607 8608 8609 8610"}
+          ports:
+            - {containerPort: 88, protocol: TCP}
+            - {containerPort: 88, protocol: UDP}
+          readinessProbe:
+            exec:
+              command: [test, -f, /var/lib/kerberator-kdc/export/done]
+            periodSeconds: 3
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: data, mountPath: /var/lib/kerberator-kdc}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: config
+          configMap: {name: op06-kdc-config, defaultMode: 0755}
+        - name: data
+          emptyDir: {}
