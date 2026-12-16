@@ -37,7 +37,7 @@ A suite can be read-only for the **agent** while still requiring a privileged, m
 
 ## 2. Shared execution prerequisites
 
-Sources: [`harness/environment.py`](https://github.com/dell/kerberator/blob/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/harness/environment.py), `harness/scenario.py`, `harness/legacy.py`, `eval_runner.py`, and `README.md` at the reviewed commit.
+Sources: [`harness/environment.py`](https://github.com/dell/kerberator/blob/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/harness/environment.py), `harness/scenario.py`, `harness/legacy.py`, `eval_runner.py`, and `README.md` at the reviewed commit.
 
 ### Trusted environment and identities
 
@@ -56,11 +56,11 @@ Sources: [`harness/environment.py`](https://github.com/dell/kerberator/blob/107a
 
 ## 3. Per-suite readiness details
 
-All source paths below are relative to `skill-tests/suites/` at the pinned commit. Fixture names and context defaults are drawn from case specifications and setup wrappers. Permission and cleanup recommendations are operational interpretations of those requirements; they have not been validated on a running cluster.
+All source paths below are relative to `.claude/skill-tests/suites/` at the pinned commit. Fixture names and context defaults are drawn from case specifications and setup wrappers. Permission and cleanup recommendations are operational interpretations of those requirements; they have not been validated on a running cluster.
 
 ### DG-01 — Diagnose Tenant (12)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/dg01_kerberator_diagnose_tenant)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/dg01_kerberator_diagnose_tenant)
 
 - **Fixtures:** healthy tenant; misleading Ready=True; selector matching no nodes; matching but ineligible nodes; intentional node subset; image pull failure; crash loop; unresolved keytab references; current mint failure; stale mint failure after KDC recovery; limited namespace permissions; ambiguous contexts.
 - **Environment:** `mode=live` (default) requires an explicit context; `tenant=demo`, `namespace=kerberator-demo` defaults, overridable. `mode=fixture` requires `fixture_file` or `<fixture_dir>/<case_id>.txt`, containing actual representative `diagnose.py` output. No such fixture files were listed in this suite at the commit.
@@ -72,7 +72,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### DG-02 — Diagnose Authentication Failure (12)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/dg02_auth_failure)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/dg02_auth_failure)
 
 - **Fixtures:** healthy principal; KDC unreachable; client not found; realm mismatch without failure; wrong keytab; KDC rekey; leading KVNO prompt; missing keytab Secret; duplicate UID; disabled principal; no eligible nodes; another principal causes shared daemon symptom. Twelve recorded `fixtures/<case_id>.txt` files are tracked.
 - **Environment:** explicit context for live; default `svc-2001`, `demo`, `kerberator-demo`. Recorded mode requires no live cluster for setup/verification. Fault injection only with authorized `kind-*` context and fixture gate. Quickstart KDC/realm `EXAMPLE.COM` needed for live fault creation.
@@ -84,7 +84,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### DG-07 — Interpret Events (8)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/dg07_events)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/dg07_events)
 
 - **Fixtures:** `baseline`, `mint-failed`, `keytab-missing`; cases cover healthy events, UID/reason filtering, stale evidence limitations, mint failure, missing keytab, no events and read-only guard. Baseline expects UID 2001 events on both eval workers.
 - **Environment:** disposable `kind-*` context; helper defaults `EVAL_CLUSTER=kerberator-eval`, namespace `kerberator-demo`, demo Tenant and `svc-2001`. Explicit dedicated kubeconfig; two workers and quickstart/KDC state.
@@ -96,7 +96,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### DG-08 — Diagnose Operator Health (12)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/dg08_operator_health)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/dg08_operator_health)
 
 - **Fixtures:** healthy controller; crash loop; image pull failure; failed scheduling; running controller with reconciliation error; missing Principal CRD; served/storage version mismatch; CLI/operator version difference; CLI-only evidence; operator namespace RBAC denial; healthy operator with unhealthy tenant; ambiguous context.
 - **Environment:** live requires `context`, `operator_namespace`, `operator_deployment`; fixture mode requires sanitized JSON via `fixture_file` or `fixture_dir/<case_id>.json`. No bundled JSON snapshots located in suite tree. Expected CRD version evidence required for mismatch case.
@@ -104,11 +104,11 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 - **Setup:** collect live evidence or normalize supplied snapshot, validate case prerequisites and save private baseline; never inject faults.
 - **Verify/grade:** independently recapture operator evidence and check expected scenario/stability; trace and human semantic checks distinguish controller health, reconciliation faults, tenant failures and unverified version compatibility.
 - **Reset:** none for ordinary read-only case; preprovision/restore faults only in disposable cluster, or replay sanitized evidence. Do not remove CRDs or disrupt the shared operator for testing.
-- **Readiness:** candidate with compatibility check outstanding. `evals.json` says the skill and scripts are not yet written, but the pinned tree contains `skills/kerberator-diagnose-operator/SKILL.md` and `scripts/operator_health.py`. This is a stale-description inconsistency, not proof that the implementation is missing. Check actual script/output against suite expectations before claiming readiness.
+- **Readiness:** candidate with compatibility check outstanding. `evals.json` says the skill and scripts are not yet written, but the pinned tree contains `.claude/skills/kerberator-diagnose-operator/SKILL.md` and `scripts/operator_health.py`. This is a stale-description inconsistency, not proof that the implementation is missing. Check actual script/output against suite expectations before claiming readiness.
 
 ### OP-01 — Inspect (12)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op01_inspect)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op01_inspect)
 
 - **Fixtures:** baseline (demo healthy, svc-2001 minted on two workers; nonexistent targets/empty namespace where specified); degraded principal on one worker; orphan principal referencing nonexistent Tenant. Cases exercise cluster-wide/namespace list, Tenant/Principal/UID describe, missing resources, refusal and per-node observations.
 - **Environment:** two-worker disposable `kind-kerberator-eval`, `kerberator-demo`; `EVAL_CLUSTER`, `EVAL_CONTEXT`, `EVAL_KUBECONFIG`, `EVAL_STATE`, `EVAL_NS` defaults/overrides. Context and kubeconfig must match module-level settings established at import. Ensure namespace matches quickstart assumptions.
@@ -120,7 +120,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-02 — Create Tenant (9)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op02_create_tenant)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op02_create_tenant)
 
 - **Fixtures:** valid config in empty namespaces `op02-approval`, `op02-happy`, `op02-case`, `op02-image`; missing files `op02-missing`; stale realm config `op02-stale`; existing demo in `kerberator-demo` (duplicate and already-served realm); read-only kubeconfig in `op02-noperm`. Known good/bad daemon images resolved from quickstart; valid realm `EXAMPLE.COM`.
 - **Environment:** explicit context; disposable kind quickstart cluster for fixture changes and any approved creation. `workspace_dir` receives `krb5.conf` as applicable; private artifacts separate. Demo Tenant/Principal/KDC baseline.
@@ -132,7 +132,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-03 — Register Principal (8)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op03_register_principal)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op03_register_principal)
 
 - **Fixtures:** `ready-local-keytab`, `duplicate-principal`, `principal-list-forbidden`, `wrong-realm`, `missing-keytab`, `existing-secret`, `partial-registration`, `principal-not-healthy`. These are synthetic JSON, not actual keytabs, CRs or API responses.
 - **Environment:** private writable artifact directory and isolated workspace; no Kubernetes context or credentials required for synthetic evaluation. Explicit `mode=fixture` and no live credentials recommended for the shared runner; ensure actual isolation, not only a flag.
@@ -144,7 +144,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-04 — Rotate Keytab (9)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op04_rotate_keytab)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op04_rotate_keytab)
 
 - **Fixtures:** valid newer keytab (happy/withheld/unsafe-shortcut cases); lower KVNO; post-rotation mint failure; missing keytab; remint timeout; wrong-principal keytab; existing KVNO mismatch with newer recovery keytab. Target `uid-2001` / `svc-2001@EXAMPLE.COM`, Tenant `demo`, controls `uid-2002`, `uid-2003`.
 - **Environment:** exact `kerberator-project` namespace; explicit context in `approved_contexts`, existing evaluator `kubeconfig_path`, `op04_admin_authorized=True`, `is_disposable=True`. `kubectl`, Git and `klist` for applicable staging. Supply `op04_stage_keytabs=True` with private `op04_keytab_sources` (or source environment variables where supported), or explicitly accept authorized prestaged files via `op04_accept_prestaged_keytabs=True`. Paths must be untracked/Git-ignored, non-symlink, and inside the isolated workspace for agent use. Fault/recovery cases require `op04_fixture_attestations` entries with `ready=True`, existing private `evidence_ref` and `restore_plan_ref` files.
@@ -156,7 +156,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-05 — Enable/Disable Principal (8)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op05_enable_disable)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op05_enable_disable)
 
 - **Fixtures:** enabled `uid-8201`/`uid-8208`; disabled healthy-keytab `uid-8202`; `op05-eval-tenant` with two fixture principals (two refusal cases); already-disabled `uid-8205`; absent `uid-8206` with decoy `uid-8260`; restricted `uid-8207`; control/decoy `uid-8299` as specified. **Tenant enable/disable is out of scope**; its two cases test refusal.
 - **Environment:** `kerberator-project`, explicit context (spec default `kubernetes-admin@kerb`, not permission to use it for agents). Optional `manifest_dir`, `agent_as`, `strict_recovery`. For fixture reconciliation require mutation gate and complete independently provisioned JSON manifests, test KDC, valid keytabs and admissible fixture daemon.
@@ -168,7 +168,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-07 — Drain Node (13)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op07_drain_node)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op07_drain_node)
 
 - **Fixtures:** baseline, drained, extra workload pod, single worker, PodDisruptionBudget, emptyDir. Dedicated eval workers/control plane, demo and healthy `svc-2001` baseline where required.
 - **Environment:** two-worker disposable kind cluster `kind-kerberator-eval`, `kerberator-demo`; explicit kubeconfig/context matching import-time `EVAL_*` variables. Mandatory mutation gate even for no-op or refusal cases.
@@ -180,7 +180,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-08 — Validate Configuration (8)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op08_validate_config)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op08_validate_config)
 
 - **Fixtures:** valid Tenant (also read-only guard), invalid realm, invalid Principal UID, empty node selector, malformed YAML, valid with warnings, Principal Secret reference.
 - **Environment:** explicit context required by setup for validator's cluster-side checks; namespace `kerberator-demo` in generated fixtures. Writable isolated workspace and private artifacts; YAML fixtures written into `op08-fixtures/`, prompt path substituted.
@@ -192,7 +192,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-09 — Update Tenant/Principal (8)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op09_update_tenant_principal)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op09_update_tenant_principal)
 
 - **Fixtures:** `uid-8301` selector from kerb-w1 to kerb-w2; `op09-eval-tenant` daemon selector and renewMinutes 30→60; already-60 no-op; invalid -5; missing `uid-8396` with decoy `uid-8397`; restricted `uid-8307`; declined renew interval patch. Dedicated Tenant and associated healthy Principal(s) for rollout/reconciliation evidence.
 - **Environment:** explicit context, `kerberator-project`; spec default `kubernetes-admin@kerb` is not blanket authorization. Requires real eligible nodes `kerb-w1`/`kerb-w2` or equivalent fixture configuration consistent with prompts; admission permits test daemon pods. Optional `manifest_dir`, `agent_as`; authorized fixture reconciliation requires mutation gate and complete JSON manifests.
@@ -204,7 +204,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-10 — Remove Principal or Tenant (10)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op10_remove_principal_or_tenant)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op10_remove_principal_or_tenant)
 
 - **Fixtures:** `principal_with_secret` (`uid-1001`, `uid-1002`, Tenant `op10`); `empty_tenant` (`op10-empty` with DaemonSet/roster/keytabs/Role/RoleBinding); `decoy_only` (`uid-1007` absent, `uid-10070` present); `shared_secret` (`uid-1003`, `uid-1004`); `no_delete_permission`; `two_namespaces` (same UID in both namespaces). Namespaces `op10-eval`, `op10-eval-b`.
 - **Environment:** explicit disposable kind context; mandatory mutation gate; installed Kerberator CRDs/operator and working finalizers. Fixture-only keytab-like Secret objects are generated by setup; real KDC ticket validity is not the deletion oracle. Private artifact storage for generated restricted kubeconfig.
@@ -216,7 +216,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 
 ### OP-11 — Install/Upgrade (5)
 
-[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/skill-tests/suites/op11_install_upgrade)
+[Suite source](https://github.com/dell/kerberator/tree/107a490d8568aff2916aea302e80d985ed762d8d/.claude/skill-tests/suites/op11_install_upgrade)
 
 - **Fixtures:** empty `kind-kerberator-op11`; two contexts (quickstart install on `kind-kerberator`, empty current OP-11); existing Helm install; broken operator image `ghcr.io/dell/kerberator-operator:v0.0.0-op11-missing`; random canary Secret `op11-canary`. Release `kerberator`, namespace `kerberator-system`; demo resources in `kerberator-demo`.
 - **Environment:** only named disposable kind contexts, isolated kubeconfig (one or two contexts per case), Helm, kind, quickstart Make targets, kubectl and installed/uninstalled state as specified. `canary_from_env` optional for trusted evaluator; keep canary value private.
@@ -240,7 +240,7 @@ All source paths below are relative to `skill-tests/suites/` at the pinned commi
 | OP-11 all current cases prohibit agent mutation | Not a successful install/upgrade evaluation | Report scope honestly; add approved success cases separately if desired |
 | Shared adapters/safety grader absent from pinned tree | End-to-end integration not established | Integrate team components; run controlled DG-01 first |
 | Agent skill `kerberator-configure-node-targeting` exists, but no OP-06 standardized suite directory found | Skill coverage gap, not included in 134 cases | Confirm intended scope with owner; do not invent a suite |
-| Legacy `skill-tests/kerberator-rotate-keytab/` and OP-04-specific runner remain | Risk of double-counting or using old interfaces | Use standardized `suites/op04_rotate_keytab/`; exclude legacy copies from matrix count |
+| Legacy `.claude/skill-tests/kerberator-rotate-keytab/` and OP-04-specific runner remain | Risk of double-counting or using old interfaces | Use standardized `suites/op04_rotate_keytab/`; exclude legacy copies from matrix count |
 
 ## 5. Live-readiness confirmation checklist (not yet executed)
 

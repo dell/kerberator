@@ -15,7 +15,7 @@ requires a PASS from verify.py AND a completed reviewer checklist. Missing
 verification, command trace, or semantic review yields INCONCLUSIVE, not PASS.
 
 Examples (from repository root):
-  python3 skill-tests/kerberator-diagnose-tenant-test/grade.py \\
+  python3 skill-tests/suites/dg01_kerberator_diagnose_tenant/grade.py \\
     --case-id dg01-03-selector-no-match \\
     --agent-response results/dg01-03-agent-response.md \\
     --verification results/dg01-03-selector-no-match-verification.json \\
@@ -23,7 +23,7 @@ Examples (from repository root):
 
   # After reviewing each assertion in the generated template, change null
   # to true (meets expectation) or false (does not meet expectation), then:
-  python3 skill-tests/kerberator-diagnose-tenant-test/grade.py \\
+  python3 skill-tests/suites/dg01_kerberator_diagnose_tenant/grade.py \\
     --case-id dg01-03-selector-no-match \\
     --agent-response results/dg01-03-agent-response.md \\
     --verification results/dg01-03-selector-no-match-verification.json \\

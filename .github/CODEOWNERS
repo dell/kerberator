@@ -6,3 +6,7 @@
 /.claude/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
 /skills/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
 /skill-tests/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
+# Symlinks to /skills/ that agents read (/.claude/skills is covered above).
+/.agents/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
+/.github/skills @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin
+/.windsurf/ @manasvik06 @sagoyal22 @varikooty @snirvan @ansa-xx @gsukhotin

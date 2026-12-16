@@ -11,7 +11,7 @@
     "repository": "dell/kerberator",
     "ref": "adf9b7b",
     "branch": "varikooty/op-11-tests",
-    "path": "skill-tests/kerberator-install-upgrade/"
+    "path": ".claude/skill-tests/kerberator-install-upgrade/"
   },
   "scope": {
     "supported_resource": "Kerberator operator installation (Helm release or install.yaml), CRDs and kubectl-krb CLI",

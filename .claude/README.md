@@ -38,6 +38,12 @@ Replace `claude-code` with your agent: `claude-code`, `github-copilot`, `codex`,
 Use `--all` in place of `-a <agent> -s '*' -y` to install every skill for every
 agent the `skills` CLI supports, not only the ones listed here.
 
+The four symlinks need a checkout with symlinks enabled. With
+`core.symlinks=false` (the default for Git on Windows, and what a zip download
+gives you) each link becomes a text file containing `../skills` and no skills
+load, with no error. Either clone with `git clone -c core.symlinks=true`, or
+run the local-checkout command above, which copies the skills instead.
+
 ## Skills
 
 Status as of 2026-11-17. PR numbers are on `dell/kerberator`, branch `skills`.

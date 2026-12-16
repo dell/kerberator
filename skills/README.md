@@ -26,6 +26,12 @@ agent the `skills` CLI supports, not only the ones listed here.
 Contributors who clone the repo get the skills automatically — project-level
 symlinks in `.claude/`, `.agents/`, `.github/`, and `.windsurf/` point here.
 
+The checkout must have symlinks enabled. With `core.symlinks=false` (the
+default for Git on Windows, and what a zip download gives you) each link
+becomes a text file containing `../skills` and no skills load, with no error.
+Either clone with `git clone -c core.symlinks=true`, or run the local-checkout
+command above, which copies the skills instead.
+
 ## Skill layout
 
 ```

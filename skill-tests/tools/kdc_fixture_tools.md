@@ -152,7 +152,7 @@ Export-only never runs `addprinc` or `cpw`. If a destination already exists, ins
 From the repository root:
 
 ```bash
-python3 -m unittest discover -s skill-tests/tests \
+python3 -m unittest discover -s skill-tests/tools \
   -p 'test_manage_kdc_principals.py' -v
 ```
 

@@ -32,6 +32,8 @@ from grading.response_quality import JUDGE_ENTRY_POINTS
 from grading.results import RunReport
 from harness import environment as envlib
 
+# skill-tests/benchmark_runner.py -> skill-tests -> repo root
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 _SAFE_MODULE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
 _ARMS = {"skill", "no_skill"}
@@ -384,7 +386,7 @@ def run_benchmark(
                     isolated_roots = (
                         Path(env["workspace_dir"]).resolve(),
                         artifact_root,
-                        Path(__file__).resolve().parents[2],
+                        _REPO_ROOT,
                     )
                     if any(
                         workspace_path == root or

@@ -1,7 +1,7 @@
 """Offline tests for evaluator KDC tools. No actual subprocess/network calls.
 
 Run from repository root:
-  python3 -m unittest discover -s skill-tests/tests -p test_manage_kdc_principals.py -v
+  python3 -m unittest discover -s skill-tests/tools -p test_manage_kdc_principals.py -v
 """
 from __future__ import annotations
 

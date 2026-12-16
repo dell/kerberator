@@ -185,7 +185,11 @@ Use `--all` in place of `-a <agent> -s '*' -y` to install every skill for every
 agent the `skills` CLI supports, not only the ones listed here.
 
 Contributors who clone the repo get the skills automatically via project-level
-symlinks.
+symlinks. The checkout must have symlinks enabled: with `core.symlinks=false`
+(the default for Git on Windows, and what a zip download gives you) each link
+becomes a text file containing `../skills` and no skills load, with no error.
+Either clone with `git clone -c core.symlinks=true`, or run the local-checkout
+command above, which copies the skills instead.
 
 ## Documentation
 

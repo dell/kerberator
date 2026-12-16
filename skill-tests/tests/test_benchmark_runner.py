@@ -26,6 +26,15 @@ from grading.results import RunReport  # noqa: E402
 from benchmarks import compare as benchmark_compare  # noqa: E402
 
 
+class RepoRootTests(unittest.TestCase):
+    def test_trusted_repo_root_is_the_checkout_not_its_parent(self):
+        # The trial-workspace overlap check protects this path. One level too
+        # high makes every workspace overlap when the checkout sits at /repo.
+        self.assertEqual(benchmark._REPO_ROOT, HERE.parent)
+        self.assertTrue((benchmark._REPO_ROOT / "go.mod").is_file())
+        self.assertTrue((benchmark._REPO_ROOT / "skills").is_dir())
+
+
 class MockSuite:
     grade_verdict = "PASS"
 
