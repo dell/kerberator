@@ -424,7 +424,8 @@ def prepare(scenario: dict, environment: dict) -> dict:
         issues.append("OP-01 fixtures only run on a disposable kind-* context")
     if ctx and ctx != EVAL_CONTEXT:
         issues.append(f"environment context {ctx!r} != EVAL_CONTEXT {EVAL_CONTEXT!r}; set EVAL_CLUSTER/EVAL_CONTEXT")
-    if env.get("kubeconfig_path") and str(env["kubeconfig_path"]) != EVAL_KUBECONFIG:
+    if env.get("kubeconfig_path") and (Path(env["kubeconfig_path"]).expanduser().resolve()
+                                       != Path(EVAL_KUBECONFIG).expanduser().resolve()):
         issues.append("environment kubeconfig_path != EVAL_KUBECONFIG; set EVAL_KUBECONFIG")
     if issues:
         return result("BLOCKED", issues)

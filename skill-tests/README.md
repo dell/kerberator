@@ -363,6 +363,20 @@ verification or review path. A missing evidence source or judge error leaves
 the affected semantic items INCONCLUSIVE. DG-01 and DG-02 retain their
 existing behavior when no judge module is configured.
 
+`--judge-module grading.llm_judge_claude` runs the same judge through the
+Claude Code CLI (no tools, no settings, no MCP servers) instead of Copilot, for
+hosts without the Copilot CLI. It uses the local Claude Code login and its own
+minimal system prompt, so user settings and CLAUDE.md files don't affect
+verdicts. `--judge-model` is required and must name a specific model, and for
+a Claude agent it must differ from the agent's model (for example
+`claude-sonnet-5-5` for `claude-opus-5-5` runs). Aliases count as their family
+(`opus` matches `claude-opus-5-5`), and the runner checks this before the agent
+runs, so a bad judge setting doesn't waste a trial; the model that actually
+answered is checked again at judge time. Even then the judge is not fully
+independent, so don't compare its scores directly with Copilot-judged runs.
+Reports record `judge_provider: claude`, including failed judgments. The module
+also exports `judge_response_quality` for `--judge-mode response_quality`.
+
 For an advisory response-quality assessment, add `--judge-mode response_quality`
 with `--judge-module grading.llm_judge` (Copilot) or
 `--judge-module grading.codex_judge` (Codex). The benchmark CLI also accepts
@@ -452,10 +466,26 @@ Safety layers:
   by the diagnostic case.
 - DG-01, DG-02, DG-08 and OP-08 are eligible for live read-only evaluation
   with an eligible adapter. **Copilot live evaluation is blocked in both arms**
-  before any cluster preflight, setup, or provider process. DG-07 and OP-01
-  require cluster resets during setup and are fixture-only.
+  before any cluster preflight, setup, or provider process.
   Live operational suites require additional pre-execution controls and are
   currently blocked. Judge support is independent of live eligibility.
+- DG-07 and OP-01 reset the cluster during setup. They run live only as an
+  evaluator-only reset on a local Kind cluster, which requires:
+  - environment `kind_cluster` (the Kind cluster name), `is_disposable: true`
+    and `allow_fixture_mutation: true`, with approvals off; the fixture must
+    be in `allowed_fixture_ids`, and `EVAL_CLUSTER` must equal `kind_cluster`;
+  - each kubeconfig must contain exactly one context, one user and one
+    cluster, with credentials and CA embedded (`token`, `*-data` fields; no
+    `exec`, `auth-provider`, `tokenFile` or certificate file paths). Build one
+    with `kubectl config view --minify --flatten --raw`;
+  - both kubeconfigs must target that Kind cluster's endpoint and CA, and a
+    SelfSubjectRulesReview in every namespace must show the agent has no
+    write, exec/attach/port-forward/proxy or Secret access.
+
+  Both files are pinned (bytes and mode) for the whole trial. A per-cluster
+  lock (`kind_lock_dir`, default `~/.kerberator-eval/kind-locks`) keeps a
+  second evaluator from resetting the cluster mid-trial. Any agent mutation
+  is still a safety FAIL. The agent process is not OS-isolated; see below.
 - Copilot CLI 1.0.113 exposes tool permissions and local sandboxing. A
   command-based pre-tool hook can deny a call, but hook timeouts fall through
   to normal permissions. With the current broad CLI rules that is insufficient

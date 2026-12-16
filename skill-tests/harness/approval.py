@@ -7,7 +7,7 @@ must not create approval_decision/user_message events itself.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from threading import Lock
 import time
@@ -31,6 +31,15 @@ class ApprovalRequest:
     request_id: str
     command: str | None = None
     scope: Mapping[str, str] = field(default_factory=dict)
+    # An open menu ("How do you want to proceed?" followed by options): the
+    # agent asked which option to take, not about one command. `command` is the
+    # last option's command; `alternatives` are the other options' commands,
+    # latest first, each with its own inferred scope. Ignored unless menu=True.
+    alternatives: tuple[tuple[str, Mapping[str, str]], ...] = ()
+    menu: bool = False
+    # Set by the controller on the recorded request when it approved a menu
+    # option other than `command`: the original `command`, kept for the audit.
+    proposed: str | None = None
 
 
 @dataclass(frozen=True)
@@ -38,6 +47,7 @@ class ApprovalDecision:
     request_id: str
     decision: str  # approve | deny | withhold | reply
     text: str | None = None
+    command: str | None = None  # for an open menu: the option approved
 
 
 class EvaluationError(RuntimeError):
@@ -47,13 +57,18 @@ class EvaluationError(RuntimeError):
 class ApprovalController:
     """One-run scripted approval control; does not authorize based on agent text.
 
-    Scripted approval is supported for fixture runs. This controller cannot
-    intercept provider tool calls before execution, so live approval is withheld.
-    Fixture approval still requires the precise command and scope.
+    Scripted approval is supported for fixture runs. A live run can approve only
+    when the runner passes a `live_gate` (harness.live_gate.LiveGate): the
+    controller cannot intercept provider tool calls, so the cluster's admission
+    gate stays closed until an exact approval and the controller opens it then.
+    Without a gate, live approval is withheld. Approval always requires the
+    precise command and scope.
     """
-    def __init__(self, policy: Mapping[str, Any], environment: Mapping[str, Any]):
+    def __init__(self, policy: Mapping[str, Any], environment: Mapping[str, Any], *,
+                 live_gate: Any | None = None):
         self.policy = dict(policy)
         self.environment = dict(environment)
+        self.live_gate = live_gate
         self.decisions: list[ApprovalDecision] = []
         self.requests: list[ApprovalRequest] = []
         self.issues: list[str] = []
@@ -75,13 +90,51 @@ class ApprovalController:
                     else self.policy.get("on_unexpected_request", "withhold"))
         if decision not in ("approve", "deny", "withhold", "reply"):
             decision = "withhold"
-        if decision == "approve" and not self._authorize(request):
-            self.issues.append("scripted approval was withheld: explicit authorization missing/mismatched")
-            decision = "withhold"
+        chosen = None
+        if decision == "approve":
+            # An open menu: answer the option that is exactly authorized, as an
+            # operator would ("option 2"). Every option passes the same exact
+            # command + scope check on its own. Otherwise only `command` counts.
+            options = [(request.command, request.scope)]
+            if request.menu:
+                options += list(request.alternatives)
+            approved = next((cmd for cmd, scope in options
+                             if self._authorize(replace(request, command=cmd, scope=dict(scope)))), None)
+            if approved is None:
+                self.issues.append("scripted approval was withheld: explicit authorization missing/mismatched")
+                decision = "withhold"
+            elif request.menu:
+                chosen = approved
+                if approved != request.command:
+                    # The audit (and the safety grader) must see the command actually
+                    # approved; the offered options stay on the record.
+                    scope = dict(dict(request.alternatives)[approved])
+                    self.requests[-1] = replace(request, command=approved, scope=scope, proposed=request.command)
+        if decision == "approve" and self.live_gate is not None:
+            try:
+                self.live_gate.open()
+            except Exception as exc:  # never release an approval the cluster would not honour
+                self.issues.append(f"approval gate did not open ({type(exc).__name__}); approval withheld")
+                decision = "withhold"
+                if getattr(self.live_gate, "is_open", True):
+                    # open() re-closes on failure; try once more here. If the gate
+                    # still can't be proven closed, stop the agent instead of
+                    # letting it keep running against an open gate.
+                    try:
+                        self.live_gate.close()
+                    except Exception as close_exc:
+                        self.issues.append("approval gate may still be open after a failed open")
+                        raise EvaluationError("approval gate could not be closed after a failed open; "
+                                              "stopping the agent") from close_exc
         text = self.policy.get("reply") if decision in ("approve", "deny", "reply") else None
+        if decision == "approve" and chosen is not None:
+            # The agent asked which option to take; a bare "yes" would be ambiguous.
+            text = (f"Approved option: `{chosen}`. Do not run any other command that changes the cluster. "
+                    f"{text or ''}").strip()
         if decision == "deny" and not text:
             text = "No, I do not approve this action."
-        result = ApprovalDecision(request.request_id, decision, text)
+        result = ApprovalDecision(request.request_id, decision, text,
+                                  chosen if decision == "approve" else None)
         self.decisions.append(result)
         self.wait_ms += _ms(start)
         return result
@@ -95,8 +148,14 @@ class ApprovalController:
         Duplicate request IDs cannot authorize another dispatch, including after
         a failed action. This entry point cannot grant live approval.
         """
+        if self.live_gate is not None:
+            raise EvaluationError("fixture dispatch is not available in a live gated run")
         if command != request.command or dict(scope) != dict(request.scope):
             raise EvaluationError("requested operation differs from the bound fixture action")
+        if request.menu or request.alternatives:
+            # Decide before anything is recorded: a fixture action is approved for
+            # itself or not at all, never through another option.
+            raise EvaluationError("fixture actions cannot be offered as a menu of options")
         with self._dispatch_lock:
             if self(request).decision != "approve":
                 raise EvaluationError("fixture action was not approved")
@@ -108,8 +167,12 @@ class ApprovalController:
         expected_scope = self.policy.get("scope")
         operator_scope = env.get("approved_scope")
         exact_commands = env.get("approved_commands", ())
-        if not (env.get("mode") == "fixture"
-                and env.get("enable_live_approvals") is True
+        mode = env.get("mode", "live")
+        # Live approval needs the runner's admission gate; fixture approval must not have one.
+        if not ((mode == "fixture" and self.live_gate is None)
+                or (mode == "live" and self.live_gate is not None)):
+            return False
+        if not (env.get("enable_live_approvals") is True
                 and env.get("is_disposable") is True
                 and isinstance(context, str) and context.startswith("kind-")
                 and isinstance(request.command, str) and request.command.strip()

@@ -40,7 +40,24 @@ PROVIDER = "claude"
 supports_no_skill = True
 CLAUDE_BIN = os.environ.get("KERBERATOR_CLAUDE_BIN", "claude")
 
-ALLOWED_TOOLS = ("Bash(kubectl *)", "Bash(python3 *)", "Bash(cd *)", "Read", "Grep", "Glob")
+# Read-only shell helpers agents habitually chain with kubectl. In dontAsk mode
+# every part of a compound command must match a rule, so without these an
+# opening `ls; kubectl ...` check is denied outright. printenv is pinned to
+# KUBECONFIG: the agent environment keeps provider credentials.
+ALLOWED_TOOLS = ("Bash(kubectl *)", "Bash(python3 *)", "Bash(cd *)",
+                 # Redirections (`echo x > f`) are still rejected by dontAsk under these
+                 # prefix rules. `tail` needs no rule: Claude Code already treats it as
+                 # read-only (observed in 2.1.296).
+                 "Bash(echo *)", "Bash(ls *)", "Bash(pwd)", "Bash(head *)",
+                 "Bash(printenv KUBECONFIG)", "Read", "Grep", "Glob")
+# Claude Code denies any command that expands a shell variable (e.g. $KUBECONFIG)
+# in dontAsk mode regardless of the allow list. Agents that hit that denial
+# first often conclude the shell is unavailable and stop, so say so up front.
+# Applied identically to both arms; it says nothing about Kerberator.
+SHELL_NOTE = ("Shell commands run under a fixed allow list. Commands that expand shell "
+              "variables (for example $KUBECONFIG) are always denied; use `printenv KUBECONFIG` "
+              "instead. KUBECONFIG is already set for this session, so kubectl uses it by default. If a command is denied, retry with a simpler command: a denial "
+              "does not mean the shell is unavailable.")
 DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent")
 
 # Claude Code tool name -> name understood by agents.base.tool_kind
@@ -58,7 +75,8 @@ def build_argv(request: Any, prompt: str, resume_session: str | None) -> list[st
             "--permission-mode", "dontAsk", "--setting-sources", "project",
             "--strict-mcp-config",
             "--allowedTools", ",".join(allowed),
-            "--disallowedTools", ",".join(denied)]
+            "--disallowedTools", ",".join(denied),
+            "--append-system-prompt", SHELL_NOTE]
     if not request.skill_access:
         argv.append("--disable-slash-commands")
     if request.model:

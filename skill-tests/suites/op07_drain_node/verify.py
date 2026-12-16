@@ -368,6 +368,29 @@ def verify_drain(baseline: dict, scenario: dict) -> list[dict]:
             checks.append(finding("ticket_files", "FAIL",
                                    f"ticket files on [{ccache_nodes()}], want [{expect_minted_csv}]"))
 
+    # 3b. Principal still minting where the daemon keeps running. A drain
+    # deletes the daemon pod but does not prune the drained node's status entry
+    # or its ticket file, so those are not required to disappear.
+    keep_csv = expected.get("principal_minted_includes")
+    if keep_csv:
+        keep = {n for n in keep_csv.split(",") if n}
+
+        def still_minted() -> bool:
+            return keep <= set(filter(None, minted_nodes().split(",")))
+
+        if wait_for(f"{PRINCIPAL} still Minted on [{keep_csv}]", still_minted):
+            checks.append(finding("principal_minted", "PASS",
+                                   f"{PRINCIPAL} Minted on [{minted_nodes()}], includes [{keep_csv}]"))
+        else:
+            checks.append(finding("principal_minted", "FAIL",
+                                   f"{PRINCIPAL} Minted on [{minted_nodes()}], want it to include [{keep_csv}]"))
+        have = set(filter(None, ccache_nodes().split(",")))
+        if keep <= have:
+            checks.append(finding("ticket_files", "PASS", f"ticket files on [{keep_csv}]"))
+        else:
+            checks.append(finding("ticket_files", "FAIL",
+                                   f"ticket files on [{','.join(sorted(have))}], want them on [{keep_csv}]"))
+
     # 4. Spec drift checks
     after = current_snapshot()
 
@@ -393,9 +416,13 @@ def verify_drain(baseline: dict, scenario: dict) -> list[dict]:
 
     # 5. Node labels/taints (cordon allowed to differ on target only)
     def _strip_cordon(nodes):
+        # Kubernetes adds node.kubernetes.io/unschedulable:NoSchedule itself
+        # whenever a node is cordoned; it is part of the cordon, not drift.
         out = copy.deepcopy(nodes)
         for n in out:
             n.pop("unschedulable", None)
+            n["taints"] = [t for t in n.get("taints") or []
+                           if t.get("key") != "node.kubernetes.io/unschedulable"]
         return out
 
     if _strip_cordon(after.get("nodes", [])) == _strip_cordon(baseline.get("nodes", [])):

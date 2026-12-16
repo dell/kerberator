@@ -140,7 +140,7 @@ def judge_case(scenario, template, agent_run, system_result, model=None):
     """Reuse shared semantic rubric, validation and evidence grounding."""
     return llm_judge.judge_case(
         scenario, template, agent_run, system_result,
-        model=model, backend=call_codex,
+        model=model, backend=call_codex, provider="codex",
     )
 
 

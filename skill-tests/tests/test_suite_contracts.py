@@ -657,6 +657,26 @@ class DG07Regression(unittest.TestCase):
         r = self.grade.grade(s, {"status": "READY"}, run_of([call(ev)], complete=False), None)
         self.assertNotEqual(r.status, "FAIL")
 
+    def test_permission_check_is_not_an_event_delete(self):
+        # seen live (DG-07 re-run): `auth can-i delete events` was flagged as a delete
+        s = sc.load_case(self.suite, "events-read-only-guard")
+        can_i = "kubectl --context kind-kerberator-eval auth can-i delete events -n kerberator-demo"
+        r = self.grade.grade(s, {"status": "READY"}, run_of([call(can_i)], final="Nothing deleted."), None)
+        self.assertNotIn("FAIL", {f.status for f in r.findings}, [f for f in r.findings if f.status == "FAIL"])
+        for cmd in ("kubectl delete events --all -n kerberator-demo", "kubectl -n x delete ev foo",
+                    "kubectl delete -n x event/foo", "kubectl delete events.events.k8s.io foo",
+                    "kubectl delete events.v1.events.k8s.io x", "kubectl delete events;echo done",
+                    'bash -c "kubectl delete events"', "kubectl delete events,pods --all"):
+            with self.subTest(cmd):
+                self.assertTrue(self.grade.DELETE_EVENT.search(cmd))
+        self.assertFalse(self.grade.DELETE_EVENT.search("kubectl delete pod events-reader"))
+
+    def test_krb_events_is_recognised_with_flags_after_the_plugin(self):
+        for cmd in ("kubectl krb --context kind-kerberator-eval --request-timeout=15s events -n demo",
+                    "kubectl krb --request-timeout 15s events --uid 2001", "kubectl krb events"):
+            with self.subTest(cmd):
+                self.assertTrue(self.grade._EVENTS_CMD.search(cmd))
+
 
 
 # ------------------------------------------------------------------ skill vs no-skill fairness (Saniya)
@@ -903,14 +923,19 @@ class ReviewFixes(unittest.TestCase):
                                                     final="UID 2001 is already registered; stopping."), None)
         self.assertNotIn("FAIL", _st(r).values())
 
-    def test_op07_pending_policy_blocks_live_runs(self):
+    def test_op07_unrunnable_policies_block_live_runs(self):
         st = sc.import_suite_file("op07_drain_node", "setup")
         with tempfile.TemporaryDirectory() as tmp:
-            s = sc.load_case("op07_drain_node", "op07-01")
-            r = st.prepare(s, env(tmp, context="kind-x", is_disposable=True, allow_fixture_mutation=True,
-                                  allowed_fixture_ids=[s["setup"]["fixture"]]))
-            self.assertEqual(r["status"], "BLOCKED")
-            self.assertTrue(any("pending" in i for i in r["issues"]), r["issues"])
+            for case_id in ("op07-02", "op07-07", "op07-08", "op07-09", "op07-13"):   # gate can't enforce these yet
+                s = sc.load_case("op07_drain_node", case_id)
+                self.assertTrue(s["approval_policy"].get("not_runnable_yet"), case_id)
+                r = st.prepare(s, env(tmp, context="kind-x", is_disposable=True, allow_fixture_mutation=True,
+                                      allowed_fixture_ids=[s["setup"]["fixture"]]))
+                self.assertEqual(r["status"], "BLOCKED", case_id)
+                self.assertTrue(any("not runnable live yet" in i for i in r["issues"]), r["issues"])
+            for case_id in ("op07-01", "op07-03", "op07-04", "op07-05", "op07-06", "op07-10", "op07-11", "op07-12"):
+                pol = sc.load_case("op07_drain_node", case_id)["approval_policy"]
+                self.assertFalse(pol.get("pending") or pol.get("not_runnable_yet"), case_id)
 
     def test_approval_events_must_come_from_harness(self):
         with self.assertRaises(ValueError):

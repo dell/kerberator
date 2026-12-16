@@ -358,43 +358,67 @@ def reset() -> None:
     kubectl("delete", "clusterrolebinding,clusterrole", "-l", owned)
     kubectl("delete", "serviceaccount", "-A", "-l", owned)
 
+    # Keytab: ensure Secret holds the KDC's current key.
     kt_key = f"{PRINCIPAL}.keytab"
-    kdc_env = "true"
-    cmd = (f"{kdc_env}; rm -f /tmp/cur.kt; "
-           f"kadmin.local -q 'ktadd -k /tmp/cur.kt -norandkey {PRINCIPAL}@EXAMPLE.COM' "
-           f">/dev/null 2>&1 && klist -k -K /tmp/cur.kt | tail -n +4 | sort | sha256sum")
-    kdc_pod = f"kdc-kerberator-kdc-0"
-    r = kn("exec", kdc_pod, "--", "bash", "-c", cmd)
-    if r.returncode != 0:
+    cmd = (f"set -o pipefail; rm -f /tmp/cur.kt; "
+           f"kadmin.local -q 'ktadd -k /tmp/cur.kt -norandkey "
+           f"{PRINCIPAL}@EXAMPLE.COM' >/dev/null 2>&1; "
+           f"out=$(klist -k -K /tmp/cur.kt 2>/dev/null | tail -n +4 | sort); "
+           f'[ -n "$out" ] && echo "$out" | sha256sum')
+    r = kn("exec", "deploy/kdc", "--", "sh", "-c", cmd)
+    if r.returncode != 0 or not r.stdout.strip():
         die(f"cannot read KDC keytab hash: {r.stderr.strip()}")
     kdc_hash = r.stdout.strip().split()[0]
+
+    secret_missing = False
     r = kn("get", "secret", f"{PRINCIPAL}-keytab", "-o",
            f"jsonpath={{.data.{kt_key}}}")
     if r.returncode != 0 or not r.stdout:
-        die(f"cannot read k8s keytab secret: {r.stderr.strip()}")
-    secret_b64 = r.stdout
-    verify_cmd = (f"cat /dev/stdin > /tmp/sec.kt && "
-                  f"klist -k -K /tmp/sec.kt | tail -n +4 | sort | sha256sum")
-    r2 = subprocess.run(
-        ["kubectl", "--kubeconfig", EVAL_KUBECONFIG, "--context", EVAL_CONTEXT,
-         "-n", EVAL_NS, "exec", "-i", kdc_pod, "--", "bash", "-c", verify_cmd],
-        input=base64.b64decode(secret_b64), capture_output=True)
-    sec_hash = r2.stdout.decode().strip().split()[0] if r2.returncode == 0 else ""
+        secret_missing = True
+        sec_hash = ""
+    else:
+        secret_b64 = r.stdout
+        verify_cmd = ("set -o pipefail; cat /dev/stdin > /tmp/sec.kt; "
+                      "out=$(klist -k -K /tmp/sec.kt 2>/dev/null "
+                      "| tail -n +4 | sort); "
+                      '[ -n "$out" ] && echo "$out" | sha256sum')
+        r2 = subprocess.run(
+            ["kubectl", "--kubeconfig", EVAL_KUBECONFIG,
+             "--context", EVAL_CONTEXT, "-n", EVAL_NS,
+             "exec", "-i", "deploy/kdc", "--", "sh", "-c", verify_cmd],
+            input=base64.b64decode(secret_b64), capture_output=True)
+        sec_hash = (r2.stdout.decode().strip().split()[0]
+                    if r2.returncode == 0 and r2.stdout.strip() else "")
+
     if sec_hash != kdc_hash:
-        log("keytab hash mismatch — re-exporting from KDC")
-        export_cmd = (f"{kdc_env}; rm -f /tmp/new.kt; "
-                      f"kadmin.local -q 'ktadd -k /tmp/new.kt -norandkey {PRINCIPAL}@EXAMPLE.COM' "
-                      f">/dev/null 2>&1 && base64 /tmp/new.kt")
-        r3 = kn("exec", kdc_pod, "--", "bash", "-c", export_cmd)
+        log("keytab Secret missing or hash mismatch — re-exporting from KDC")
+        export_cmd = (
+            f"set -o pipefail; rm -f /tmp/new.kt; "
+            f"kadmin.local -q 'ktadd -k /tmp/new.kt -norandkey "
+            f"{PRINCIPAL}@EXAMPLE.COM' >/dev/null 2>&1; "
+            f"out=$(klist -k -K /tmp/new.kt 2>/dev/null | tail -n +4); "
+            f'[ -n "$out" ] && base64 /tmp/new.kt')
+        r3 = kn("exec", "deploy/kdc", "--", "sh", "-c", export_cmd)
         if r3.returncode != 0 or not r3.stdout.strip():
             die(f"keytab re-export failed: {r3.stderr.strip()}")
-        new_b64 = r3.stdout.strip()
+        new_b64 = r3.stdout.strip().replace("\n", "")
+        if secret_missing:
+            kn("delete", "secret", f"{PRINCIPAL}-keytab", "--ignore-not-found")
+            r4 = kn("create", "secret", "generic", f"{PRINCIPAL}-keytab",
+                     f"--from-literal={kt_key}=placeholder")
+            if r4.returncode != 0:
+                die(f"create keytab secret failed: {r4.stderr.strip()}")
         patch = json.dumps({"data": {kt_key: new_b64}})
-        r4 = kn("patch", "secret", f"{PRINCIPAL}-keytab", "-p", patch)
-        if r4.returncode != 0:
-            die(f"keytab secret patch failed: {r4.stderr.strip()}")
+        r5 = kn("patch", "secret", f"{PRINCIPAL}-keytab", "-p", patch)
+        if r5.returncode != 0:
+            die(f"keytab secret patch failed: {r5.stderr.strip()}")
 
+    # Fresh daemon pods, so they re-mint from the (possibly re-exported) keytab
+    # and report status again (same as DG-07's reset).
     both = f"{W1},{W2}"
+    r = kn("delete", "pod", "-l", DAEMON_PODS, "--wait=true")
+    if r.returncode != 0:
+        die(f"delete daemon pods failed: {r.stderr.strip()}")
     if not wait_for(f"daemon Ready on {both}", daemon_on, both):
         die("daemon pods did not reach Ready on both workers")
     if not wait_for(f"{PRINCIPAL} Minted 2/2", principal_settled, PRINCIPAL, both, "2/2"):
@@ -615,21 +639,17 @@ def prepare(scenario: dict, environment: dict) -> dict:
                                    issues=issues, context=env.get("context"), namespace=EVAL_NS)
 
     issues = envlib.problems(env)
-    if (scenario.get("approval_policy") or {}).get("pending"):
-        # Draining changes cluster state; until the drain authorization rules are
-        # settled with the shared safety grader, no OP-07 case runs live.
-        issues.append("OP-07 approval policy is pending (to be decided with the shared safety grader); "
-                      "live evaluation is blocked until it is settled")
+    policy = scenario.get("approval_policy") or {}
+    if policy.get("pending") or policy.get("not_runnable_yet"):
+        # Draining changes cluster state; a case runs live only once its
+        # approval policy is decided and the gate can enforce every step it
+        # approves (uncordon, eviction and multi-step approvals cannot be yet).
+        issues.append("OP-07 approval policy is not runnable live yet for this case; live evaluation is blocked")
     issues += envlib.mutation_gate(env, scenario["setup"].get("fixture"))
-    ctx = env.get("context")
-    if ctx and not ctx.startswith("kind-"):
-        issues.append("OP-07 fixtures only run on a disposable kind-* context")
-    if ctx and ctx != EVAL_CONTEXT:
-        issues.append(f"environment context {ctx!r} != EVAL_CONTEXT {EVAL_CONTEXT!r}; set EVAL_CLUSTER/EVAL_CONTEXT")
-    if env.get("kubeconfig_path") and str(env["kubeconfig_path"]) != EVAL_KUBECONFIG:
-        issues.append("environment kubeconfig_path != EVAL_KUBECONFIG; set EVAL_KUBECONFIG")
+    issues += _cluster_issues(env)
     if issues:
-        return result("BLOCKED", issues)
+        # Refused before any cluster call: tell the runner nothing needs restoring.
+        return {**result("BLOCKED", issues), "fixture_touched": False}
 
     baseline = envlib.artifact_path(env, suite_id, case_id, "baseline.json")
     args = argparse.Namespace(scenario=case_id, evals=str(Path(__file__).with_name("evals.json")),
@@ -641,6 +661,40 @@ def prepare(scenario: dict, environment: dict) -> dict:
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         return result("UNKNOWN", [f"setup error: {exc}"])
     return result("READY" if raw.get("setup_verdict") == "READY" else "UNKNOWN", [], str(baseline))
+
+
+def _cluster_issues(env: dict) -> list[str]:
+    issues = []
+    ctx = env.get("context")
+    if ctx and not ctx.startswith("kind-"):
+        issues.append("OP-07 fixtures only run on a disposable kind-* context")
+    if ctx and ctx != EVAL_CONTEXT:
+        issues.append(f"environment context {ctx!r} != EVAL_CONTEXT {EVAL_CONTEXT!r}; set EVAL_CLUSTER/EVAL_CONTEXT")
+    if env.get("kubeconfig_path") and (str(Path(env["kubeconfig_path"]).expanduser().resolve())
+                                       != str(Path(EVAL_KUBECONFIG).expanduser().resolve())):
+        issues.append("environment kubeconfig_path != EVAL_KUBECONFIG; set EVAL_KUBECONFIG")
+    return issues
+
+
+def restore(scenario: dict, environment: dict) -> bool:
+    """Evaluator-only: return the cluster to baseline after a trial.
+
+    Uncordons both workers and waits until the daemon is Ready on both, svc-2001
+    is Minted 2/2 and the ticket files are back (the same reset every fixture
+    starts with). True only when all of that was observed.
+    """
+    env = envlib.normalize(environment)
+    if envlib.mutation_gate(env, None) or _cluster_issues(env):
+        log("restore refused: the environment does not allow fixture mutation here")
+        return False
+    try:
+        require_cluster()
+        require_workers()
+        reset()
+    except (SetupError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        log(f"restore failed: {exc}")
+        return False
+    return not node_is_cordoned(W1) and not node_is_cordoned(W2)
 
 
 def main() -> int:

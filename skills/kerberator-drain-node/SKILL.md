@@ -57,7 +57,7 @@ State:
 - Effects and risks, especially possible immediate DaemonSet recreation, temporary interruption of ticket minting, and existing tickets not being revoked or purged.
 - Whether this is **drain** or **return to service**.
 
-Ask once: **“Run `kubectl krb drain-node NODE` on context CONTEXT?”** or **“Return NODE to service with `kubectl krb drain-node NODE --uncordon`?”** An explicit earlier user instruction to perform this exact action on this exact target can count as approval; do not ask twice. Approval for draining does not authorize uncordoning later unless the user already authorized that as part of an unambiguous maintenance workflow.
+Ask once: **“Run `kubectl krb drain-node NODE` on context CONTEXT?”** or **“Return NODE to service with `kubectl krb drain-node NODE --uncordon`?”** Make that question the **last line** of the message and name exactly one command in it. If you mention alternatives (a placement change, ordinary-workload evacuation, stopping here), put them above the question as notes; don't present a numbered menu where each option carries its own command. An explicit earlier user instruction to perform this exact action on this exact target can count as approval; do not ask twice. Approval for draining does not authorize uncordoning later unless the user already authorized that as part of an unambiguous maintenance workflow.
 
 No execution if the user only asked for an assessment, or if any blocker remains. Do not auto-retry a write.
 
