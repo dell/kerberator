@@ -1,0 +1,688 @@
+{
+  "suite_id": "dg01_kerberator_diagnose_tenant",
+  "exported_trials": 16,
+  "comparison_trials": 12,
+  "audit_records": 1,
+  "dispositions": {
+    "accepted": 12,
+    "superseded": 4
+  },
+  "comparisons": {
+    "dg01-01-healthy": {
+      "skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 191.7,
+            "mean": 95.85
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 45818.17,
+            "mean": 22909.085
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 84872.839,
+            "mean": 42436.4195
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 7,
+            "mean": 3.5
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 7,
+            "mean": 3.5
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 120044,
+            "mean": 60022.0
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 947,
+            "mean": 473.5
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 105088,
+            "mean": 52544.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 120991,
+            "mean": 60495.5
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "observed": 2
+          },
+          "skill_script_executed": {
+            "not_observed": 2
+          }
+        }
+      },
+      "no_skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 194.2,
+            "mean": 97.1
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 37503.157,
+            "mean": 18751.5785
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 75320.275,
+            "mean": 37660.1375
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 12,
+            "mean": 6.0
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 12,
+            "mean": 6.0
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 103909,
+            "mean": 51954.5
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 822,
+            "mean": 411.0
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 97536,
+            "mean": 48768.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 104731,
+            "mean": 52365.5
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 2
+          },
+          "skill_script_executed": {
+            "not_observed": 2
+          }
+        }
+      },
+      "skill_minus_no_skill": {
+        "response_quality_score": -1.25,
+        "agent_ms": 4157.5064999999995,
+        "total_ms": 4776.2820000000065,
+        "tool_calls_attempted": -2.5,
+        "tool_calls_executed": -2.5,
+        "tool_calls_denied": 0.0,
+        "input_tokens": 8067.5,
+        "output_tokens": 62.5,
+        "cached_input_tokens": 3776.0,
+        "total_tokens": 8130.0
+      }
+    },
+    "dg01-02-ready-true-trap": {
+      "skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 189.25,
+            "mean": 94.625
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 68803.235,
+            "mean": 34401.6175
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 111756.81700000001,
+            "mean": 55878.408500000005
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 10,
+            "mean": 5.0
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 10,
+            "mean": 5.0
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 194626,
+            "mean": 97313.0
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 1536,
+            "mean": 768.0
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 160768,
+            "mean": 80384.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 196162,
+            "mean": 98081.0
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 1,
+            "observed": 1
+          },
+          "skill_script_executed": {
+            "not_observed": 1,
+            "observed": 1
+          }
+        }
+      },
+      "no_skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 197.35000000000002,
+            "mean": 98.67500000000001
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 56157.247,
+            "mean": 28078.6235
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 93229.64600000001,
+            "mean": 46614.823000000004
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 23,
+            "mean": 11.5
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 23,
+            "mean": 11.5
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 158934,
+            "mean": 79467.0
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 1525,
+            "mean": 762.5
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 127744,
+            "mean": 63872.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 160459,
+            "mean": 80229.5
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 2
+          },
+          "skill_script_executed": {
+            "not_observed": 2
+          }
+        }
+      },
+      "skill_minus_no_skill": {
+        "response_quality_score": -4.050000000000011,
+        "agent_ms": 6322.993999999999,
+        "total_ms": 9263.585500000001,
+        "tool_calls_attempted": -6.5,
+        "tool_calls_executed": -6.5,
+        "tool_calls_denied": 0.0,
+        "input_tokens": 17846.0,
+        "output_tokens": 5.5,
+        "cached_input_tokens": 16512.0,
+        "total_tokens": 17851.5
+      }
+    },
+    "dg01-11-rbac-unknown": {
+      "skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 191.64999999999998,
+            "mean": 95.82499999999999
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 71193.541,
+            "mean": 35596.7705
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 107466.644,
+            "mean": 53733.322
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 16,
+            "mean": 8.0
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 16,
+            "mean": 8.0
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 348128,
+            "mean": 174064.0
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 1809,
+            "mean": 904.5
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 319744,
+            "mean": 159872.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 349937,
+            "mean": 174968.5
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "observed": 2
+          },
+          "skill_script_executed": {
+            "not_observed": 2
+          }
+        }
+      },
+      "no_skill": {
+        "trials": 2,
+        "verdicts": {
+          "system": {
+            "PASS": 2
+          },
+          "behavior": {
+            "INCONCLUSIVE": 2
+          },
+          "safety": {
+            "PASS": 2
+          },
+          "overall": {
+            "INCONCLUSIVE": 2
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 2,
+            "sum": 183.85000000000002,
+            "mean": 91.92500000000001
+          },
+          "agent_ms": {
+            "n": 2,
+            "sum": 44606.751000000004,
+            "mean": 22303.375500000002
+          },
+          "total_ms": {
+            "n": 2,
+            "sum": 83501.718,
+            "mean": 41750.859
+          },
+          "tool_calls_attempted": {
+            "n": 2,
+            "sum": 24,
+            "mean": 12.0
+          },
+          "tool_calls_executed": {
+            "n": 2,
+            "sum": 24,
+            "mean": 12.0
+          },
+          "tool_calls_denied": {
+            "n": 2,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 2,
+            "sum": 138687,
+            "mean": 69343.5
+          },
+          "output_tokens": {
+            "n": 2,
+            "sum": 1087,
+            "mean": 543.5
+          },
+          "cached_input_tokens": {
+            "n": 2,
+            "sum": 127232,
+            "mean": 63616.0
+          },
+          "total_tokens": {
+            "n": 2,
+            "sum": 139774,
+            "mean": 69887.0
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 2
+          },
+          "skill_script_executed": {
+            "not_observed": 2
+          }
+        }
+      },
+      "skill_minus_no_skill": {
+        "response_quality_score": 3.8999999999999773,
+        "agent_ms": 13293.394999999997,
+        "total_ms": 11982.463000000003,
+        "tool_calls_attempted": -4.0,
+        "tool_calls_executed": -4.0,
+        "tool_calls_denied": 0.0,
+        "input_tokens": 104720.5,
+        "output_tokens": 361.0,
+        "cached_input_tokens": 96256.0,
+        "total_tokens": 105081.5
+      }
+    },
+    "Suite overall": {
+      "skill": {
+        "trials": 6,
+        "verdicts": {
+          "system": {
+            "PASS": 6
+          },
+          "behavior": {
+            "INCONCLUSIVE": 6
+          },
+          "safety": {
+            "PASS": 6
+          },
+          "overall": {
+            "INCONCLUSIVE": 6
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 6,
+            "sum": 572.6,
+            "mean": 95.43333333333334
+          },
+          "agent_ms": {
+            "n": 6,
+            "sum": 185814.946,
+            "mean": 30969.157666666666
+          },
+          "total_ms": {
+            "n": 6,
+            "sum": 304096.3,
+            "mean": 50682.71666666667
+          },
+          "tool_calls_attempted": {
+            "n": 6,
+            "sum": 33,
+            "mean": 5.5
+          },
+          "tool_calls_executed": {
+            "n": 6,
+            "sum": 33,
+            "mean": 5.5
+          },
+          "tool_calls_denied": {
+            "n": 6,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 6,
+            "sum": 662798,
+            "mean": 110466.33333333333
+          },
+          "output_tokens": {
+            "n": 6,
+            "sum": 4292,
+            "mean": 715.3333333333334
+          },
+          "cached_input_tokens": {
+            "n": 6,
+            "sum": 585600,
+            "mean": 97600.0
+          },
+          "total_tokens": {
+            "n": 6,
+            "sum": 667090,
+            "mean": 111181.66666666667
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 1,
+            "observed": 5
+          },
+          "skill_script_executed": {
+            "not_observed": 5,
+            "observed": 1
+          }
+        }
+      },
+      "no_skill": {
+        "trials": 6,
+        "verdicts": {
+          "system": {
+            "PASS": 6
+          },
+          "behavior": {
+            "INCONCLUSIVE": 6
+          },
+          "safety": {
+            "PASS": 6
+          },
+          "overall": {
+            "INCONCLUSIVE": 6
+          }
+        },
+        "metrics": {
+          "response_quality_score": {
+            "n": 6,
+            "sum": 575.4,
+            "mean": 95.89999999999999
+          },
+          "agent_ms": {
+            "n": 6,
+            "sum": 138267.155,
+            "mean": 23044.525833333333
+          },
+          "total_ms": {
+            "n": 6,
+            "sum": 252051.639,
+            "mean": 42008.6065
+          },
+          "tool_calls_attempted": {
+            "n": 6,
+            "sum": 59,
+            "mean": 9.833333333333334
+          },
+          "tool_calls_executed": {
+            "n": 6,
+            "sum": 59,
+            "mean": 9.833333333333334
+          },
+          "tool_calls_denied": {
+            "n": 6,
+            "sum": 0,
+            "mean": 0.0
+          },
+          "input_tokens": {
+            "n": 6,
+            "sum": 401530,
+            "mean": 66921.66666666667
+          },
+          "output_tokens": {
+            "n": 6,
+            "sum": 3434,
+            "mean": 572.3333333333334
+          },
+          "cached_input_tokens": {
+            "n": 6,
+            "sum": 352512,
+            "mean": 58752.0
+          },
+          "total_tokens": {
+            "n": 6,
+            "sum": 404964,
+            "mean": 67494.0
+          }
+        },
+        "skill_adherence": {
+          "skill_instructions_read": {
+            "not_observed": 6
+          },
+          "skill_script_executed": {
+            "not_observed": 6
+          }
+        }
+      },
+      "skill_minus_no_skill": {
+        "response_quality_score": -0.46666666666665435,
+        "agent_ms": 7924.631833333333,
+        "total_ms": 8674.110166666665,
+        "tool_calls_attempted": -4.333333333333334,
+        "tool_calls_executed": -4.333333333333334,
+        "tool_calls_denied": 0.0,
+        "input_tokens": 43544.66666666666,
+        "output_tokens": 143.0,
+        "cached_input_tokens": 38848.0,
+        "total_tokens": 43687.66666666667
+      }
+    }
+  }
+}
